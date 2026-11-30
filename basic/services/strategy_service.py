@@ -46,12 +46,14 @@ class StrategyService:
     
     def get_signals_for_backtest(
         self,
-        start_date: date,
-        end_date: date,
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
         strategy_type: Optional[str] = None,
+        status: Optional[str] = None,
         stock_codes: Optional[List[str]] = None,
         exclude_st: bool = True,
-        exclude_cyb: bool = True
+        exclude_cyb: bool = True,
+        limit: Optional[int] = None
     ) -> List[StrategySignal]:
         """
         获取回测所需的策略信号
@@ -60,20 +62,32 @@ class StrategyService:
             start_date: 开始日期
             end_date: 结束日期
             strategy_type: 策略类型（可选）
+            status: 策略状态（可选，如 'L' 表示进行中）
             stock_codes: 指定股票代码列表（可选）
             exclude_st: 是否排除ST股票
             exclude_cyb: 是否排除创业板
+            limit: 限制返回数量
             
         Returns:
             策略信号列表
         """
-        logger.info(f"获取策略信号: {start_date} 到 {end_date}")
+        logger.info(f"获取策略信号: {start_date} 到 {end_date}, 状态: {status}")
         
         # 构建查询条件
-        query = Q(date__range=(start_date, end_date))
+        query = Q()
         
+        if start_date and end_date:
+            query &= Q(date__range=(start_date, end_date))
+        elif start_date:
+            query &= Q(date__gte=start_date)
+        elif end_date:
+            query &= Q(date__lte=end_date)
+            
         if strategy_type and strategy_type != '全部':
             query &= Q(strategy_type=strategy_type)
+            
+        if status:
+            query &= Q(current_status=status)
         
         if stock_codes:
             query &= Q(stock__ts_code__in=stock_codes)

@@ -4,6 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 import traceback
 
+from .notion_client import NotionStrategyClient
 from .services.backtest_service import BacktestService
 from .services.backtrader_service import BacktraderBacktestService
 from utils.telegram import send_telegram_message
@@ -149,15 +150,29 @@ def run_portfolio_backtest(self, filters, backtest_params):
                 msg += f"状态: {result.get('status', '未知')}\n"
                 msg += f"信息: {result.get('message', '无详细信息')}\n"
             
-logger.info("📡 正在发送 Telegram 通知...")
-sent = send_telegram_message(msg)
-if sent:
-    logger.info("✅ Telegram 通知发送成功")
-else:
-    logger.warning("❌ Telegram 通知发送失败，请检查配置或日志")
+            logger.info("📡 正在发送 Telegram 通知...")
+            sent = send_telegram_message(msg)
+            if sent:
+                logger.info("✅ Telegram 通知发送成功")
+            else:
+                logger.warning("❌ Telegram 通知发送失败，请检查配置或日志")
         except Exception as tg_e:
             logger.error(f"发送 Telegram 通知报错: {tg_e}")
         
+        # Notion 自动入库逻辑
+        try:
+            logger.info("📡 正在尝试 Notion 自动入库...")
+            client = NotionStrategyClient()
+            client.add_backtest_result(
+                stock_name=result.get('name', '未知股票'),
+                stock_code=result.get('code', '000000.SZ'),
+                strategy_type=filters.get('strategy_type', '龙回头'),
+                profit=float(result.get('total_return', 0)),
+                signal_strength=float(result.get('signal', 0))
+            )
+        except Exception as n_e:
+            logger.error(f"❌ Notion 自动入库失败: {n_e}")
+
         return result
         
     except Exception as e:

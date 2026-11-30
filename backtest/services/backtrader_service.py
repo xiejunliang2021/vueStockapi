@@ -29,11 +29,12 @@ class BacktraderBacktestService:
     def run_backtest(
         self,
         strategy_name: str,
-        start_date: date,
-        end_date: date,
-        initial_capital: Decimal,
-        capital_per_stock_ratio: Decimal,
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
+        initial_capital: Decimal = Decimal('1000000'),
+        capital_per_stock_ratio: Decimal = Decimal('0.1'),
         strategy_type: str = '龙回头',
+        status: Optional[str] = None,
         hold_timeout_days: int = 60,
         db_alias: str = 'default',
         commission: float = 0.0003,  # 佣金率
@@ -46,7 +47,7 @@ class BacktraderBacktestService:
             回测结果字典
         """
         logger.info(f"开始Backtrader回测: {strategy_name}")
-        logger.info(f"时间范围: {start_date} 至 {end_date}")
+        logger.info(f"时间范围: {start_date} 至 {end_date}, 状态: {status}")
         logger.info(f"初始资金: {initial_capital}, 单票比例: {capital_per_stock_ratio}")
         
         # 1. 获取策略信号
@@ -55,7 +56,8 @@ class BacktraderBacktestService:
         signals = self.strategy_service.get_signals_for_backtest(
             start_date=start_date,
             end_date=end_date,
-            strategy_type=strategy_type if strategy_type != '全部' else None
+            strategy_type=strategy_type if strategy_type != '全部' else None,
+            status=status
         )
         
         if not signals:
@@ -371,6 +373,7 @@ class BacktraderBacktestService:
         logger.info("【阶段2】执行批量回测...")
         
         all_trades = []
+        all_max_drawdowns = [] # 新增：初始化用于收集单只股票最大回撤的列表
         total_initial = Decimal('0')
         total_final = Decimal('0')
         success_count = 0
@@ -428,24 +431,40 @@ class BacktraderBacktestService:
             strategy_instance = results[0]
             final_value = cerebro.broker.getvalue()
             
+            # 提取分析器结果
+            drawdown_analyzer = strategy_instance.analyzers.drawdown.get_analysis()
+            
+            # 记录当前股票的最大回撤
+            current_stock_max_drawdown = Decimal('0')
+            if drawdown_analyzer:
+                # drawdown_analyzer.get('max') 返回一个字典，包含 'drawdown' (百分比), 'len', 'fromdate', 'todate'
+                # 'drawdown' 已经是百分比形式（例如，5表示5%），所以需要除以100得到小数形式
+                current_stock_max_drawdown = Decimal(str(drawdown_analyzer.get('max', {}).get('drawdown', 0))) / 100
+            
+            all_max_drawdowns.append(current_stock_max_drawdown)
+            
+            logger.info(f"    股票 {stock_id} 最大回撤: {current_stock_max_drawdown * 100:.2f}%")
+            logger.debug(f"    股票 {stock_id} drawdown_analyzer 原始数据: {drawdown_analyzer}")
+            
             # 提取交易记录
             for trade_record in strategy_instance.trades_record:
+                logger.debug(f"DEBUG: trade_record={trade_record}")
                 trade_log = {
                     'stock_code': stock_id,
-                    'buy_date': trade_record['买入日期'],
-                    'buy_price': Decimal(str(trade_record['买入价格'])),
-                    'sell_date': trade_record['卖出日期'],
-                    'sell_price': Decimal(str(trade_record['卖出价格'])),
-                    'quantity': int(trade_record['数量']),  # ✅ 从策略记录中获取实际数量
-                    'profit': Decimal(str(trade_record['盈亏金额'])),
-                    'return_rate': Decimal(str(trade_record['收益率'])),  # ✅ 已经是小数格式（0.1018表示10.18%）
-                    'sell_reason': trade_record['卖出原因'],
+                    'buy_date': trade_record['buy_date'],
+                    'buy_price': Decimal(str(trade_record['buy_price'])),
+                    'sell_date': trade_record['sell_date'],
+                    'sell_price': Decimal(str(trade_record['sell_price'])),
+                    'quantity': int(trade_record['quantity']),
+                    'profit': Decimal(str(trade_record['profit'])),
+                    'return_rate': Decimal(str(trade_record['return_rate'])),
+                    'sell_reason': trade_record['sell_reason'],
                     'strategy_type': '连续涨停',
                     # 扩展字段
-                    'hold_days': trade_record['持仓天数'],
-                    'min_diff_to_target': Decimal(str(trade_record['最小差值'])) if trade_record['最小差值'] != 'N/A' else None,
-                    'min_diff_date': trade_record['最小差值日期'] if trade_record['最小差值日期'] != 'N/A' else None,
-                    'days_to_min_diff': trade_record['距买点确定天数'] if trade_record['距买点确定天数'] != 'N/A' else None,
+                    'hold_days': trade_record['hold_days'],
+                    'min_diff_to_target': Decimal(str(trade_record['min_diff_to_target'])) if trade_record['min_diff_to_target'] is not None else None,
+                    'min_diff_date': trade_record['min_diff_date'] if trade_record['min_diff_date'] is not None else None,
+                    'days_to_min_diff': trade_record['days_to_min_diff'] if trade_record['days_to_min_diff'] is not None else None,
                 }
                 all_trades.append(trade_log)
             
@@ -470,14 +489,14 @@ class BacktraderBacktestService:
         losing_trades = sum(1 for t in all_trades if t['profit'] <= 0)
         win_rate = Decimal(str(winning_trades / total_trades)) if total_trades > 0 else Decimal('0')
         
-        # 计算最大回撤（简化版，从daily_values计算）
-        # 这里简化处理，实际可以从每个股票的回测中提取
-        max_drawdown = Decimal('0')  # 待实现
+        # 计算最大回撤：取所有单只股票回测中的最大回撤
+        max_drawdown = max(all_max_drawdowns) if all_max_drawdowns else Decimal('0')
         
         logger.info(f"总交易次数: {total_trades}")
         logger.info(f"盈利次数: {winning_trades}, 亏损次数: {losing_trades}")
         logger.info(f"胜率: {win_rate * 100:.2f}%")
         logger.info(f"总收益率: {total_return * 100:.2f}%")
+        logger.info(f"最终汇总最大回撤: {max_drawdown * 100:.2f}%") # 新增日志
         
         # 4. 保存结果到MySQL
         logger.info("=" * 50)
@@ -492,7 +511,7 @@ class BacktraderBacktestService:
             final_capital=total_final,
             total_profit=total_profit,
             total_return=total_return,
-            max_drawdown=max_drawdown,
+            max_drawdown=max_drawdown, # 使用计算出的最大回撤
             max_profit=Decimal('0'),  # 待实现
             total_trades=total_trades,
             winning_trades=winning_trades,

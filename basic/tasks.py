@@ -11,6 +11,7 @@ from .utils import StockDataFetcher
 from .analysis import ContinuousLimitStrategy
 from .views import ManualStrategyAnalysisView
 from datetime import datetime, timedelta
+from utils.telegram import send_telegram_message
 import logging
 from celery.exceptions import MaxRetriesExceededError
 from django_celery_results.models import TaskResult
@@ -21,6 +22,13 @@ import traceback
 from django.conf import settings
 from decouple import config
 from django.utils import timezone
+from decimal import Decimal
+
+# 引入 Backtrader 回测服务
+try:
+    from backtest.services.backtrader_service import BacktraderBacktestService
+except ImportError:
+    BacktraderBacktestService = None
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +89,16 @@ def update_daily_data_and_signals():
                     logger.error(f"Error saving analysis for stock {stock_data['stock']}: {str(e)}")
             
             logger.info(f"Task completed. Saved {success_count} analyses")
+            
+            # 发送 Telegram 通知
+            try:
+                msg = f"✅ **每日数据更新与分析完成**\n"
+                msg += f"日期: {current_date}\n"
+                msg += f"成功保存: {success_count} 条分析结果"
+                send_telegram_message(msg)
+            except Exception as tg_e:
+                logger.error(f"发送 Telegram 通知失败: {tg_e}")
+                
             return f"Analysis completed successfully. Saved {success_count} results"
         else:
             error_msg = analysis_result.get('message', 'Unknown error')
@@ -156,43 +174,64 @@ def analyze_stock_patterns():
     try:
         # 获取当前日期（使用时区感知的时间）
         today = timezone.now().date()
-        
-        # 检查是否为交易日
-        trading_day = TradingCalendar.objects.filter(
-            date=today,
-            is_trading_day=True
-        ).exists()
-        
-        if not trading_day:
-            logger.info(f"{today} 不是交易日，跳过分析")
-            return "Not a trading day"
-        
-        # 创建 StockDataFetcher 实例
-        fetcher = StockDataFetcher()
-        
-        # 使用 StockDataFetcher 的 analyze_stock_pattern 方法分析股票模式
-        today_str = today.strftime('%Y-%m-%d')
-        logger.info(f"使用 analyze_stock_pattern 分析日期: {today_str}")
-        
-        analysis_result = fetcher.analyze_stock_pattern(today_str)
-        
-        if analysis_result.get('status') == 'success':
-            success_count = 0
-            for stock_data in analysis_result.get('data', []):
+
+        # 分布式锁：防止同一天重复执行
+        with task_lock(f'analyze_stock_patterns_{today}', timeout=3600) as acquired:
+            if not acquired:
+                logger.info(f"analyze_stock_patterns {today} 已在运行，跳过本次执行")
+                return "Task already running"
+
+            # 检查是否为交易日
+            trading_day = TradingCalendar.objects.filter(
+                date=today,
+                is_trading_day=True
+            ).exists()
+
+            if not trading_day:
+                logger.info(f"{today} 不是交易日，跳过分析")
+                return "Not a trading day"
+
+            # 创建 StockDataFetcher 实例
+            fetcher = StockDataFetcher()
+
+            # 使用 StockDataFetcher 的 analyze_stock_pattern 方法分析股票模式
+            today_str = today.strftime('%Y-%m-%d')
+            logger.info(f"使用 analyze_stock_pattern 分析日期: {today_str}")
+
+            analysis_result = fetcher.analyze_stock_pattern(today_str)
+
+            if analysis_result.get('status') == 'success':
+                success_count = 0
+                for stock_data in analysis_result.get('data', []):
+                    try:
+                        success_count += 1
+                        logger.info(f"成功分析股票 {stock_data['stock']}")
+                    except Exception as e:
+                        logger.error(f"处理股票 {stock_data['stock']} 时出错: {str(e)}")
+
+                logger.info(f"任务完成。成功分析 {success_count} 个股票")
+
+                # 发送 Telegram 通知（Redis 去重，每天只发一次）
                 try:
-                    # 股票数据已经在 analyze_stock_pattern 方法中通过 save_strategy_details 保存到 PolicyDetails 表
-                    # 这里记录成功处理的股票数量
-                    success_count += 1
-                    logger.info(f"成功分析股票 {stock_data['stock']}")
-                except Exception as e:
-                    logger.error(f"处理股票 {stock_data['stock']} 时出错: {str(e)}")
-            
-            logger.info(f"任务完成。成功分析 {success_count} 个股票")
-            return f"分析成功完成。保存了 {success_count} 个结果"
-        else:
-            error_msg = analysis_result.get('message', '未知错误')
-            logger.error(f"分析失败: {error_msg}")
-            return f"分析失败: {error_msg}"
+                    from django.core.cache import cache
+                    tg_cache_key = f'analysis_tg_notified_{today}'
+                    if not cache.get(tg_cache_key):
+                        if success_count > 0:
+                            msg = f"✅ **每日股票分析完成**\n日期: {today}\n成功保存: {success_count} 条龙回头策略结果"
+                        else:
+                            msg = f"📊 **每日股票分析完成**\n日期: {today}\n筛选结果: 今日未筛出符合龙回头模式的股票"
+                        send_telegram_message(msg)
+                        cache.set(tg_cache_key, True, timeout=86400)
+                    else:
+                        logger.info(f"TG 通知今日已发送，跳过重复发送 ({today})")
+                except Exception as tg_e:
+                    logger.error(f"发送 Telegram 通知失败: {tg_e}")
+
+                return f"分析成功完成。保存了 {success_count} 个结果"
+            else:
+                error_msg = analysis_result.get('message', '未知错误')
+                logger.error(f"分析失败: {error_msg}")
+                return f"分析失败: {error_msg}"
             
     except Exception as e:
         logger.error(f"任务失败: {str(e)}")
@@ -201,9 +240,10 @@ def analyze_stock_patterns():
 
 @shared_task
 def daily_strategy_analysis():
-    """每日策略分析"""
+    """每日策略分析（使用 Backtrader 引擎）"""
+    logger.info("开始执行每日策略分析 (Backtrader 引擎)")
     try:
-        # 获取当前日期（使用时区感知的时间）
+        # 获取当前日期
         today = timezone.now().date()
         
         # 检查是否为交易日
@@ -214,44 +254,33 @@ def daily_strategy_analysis():
         
         if not trading_day:
             logger.info(f"{today} 不是交易日，跳过分析")
-            return
-        
-        # 获取需要分析的策略记录
-        signals = PolicyDetails.objects.filter(
-            current_status='L'  # 只分析进行中的信号
-        ).select_related('stock')
-        
-        updated_count = 0
-        for signal in signals:
-            try:
-                # 获取该股票在策略生成日期之后的日线数据
-                daily_data = StockDailyData.objects.filter(
-                    stock=signal.stock,
-                    trade_date__gt=signal.date,
-                    trade_date__lte=today
-                ).order_by('trade_date')
-                
-                if daily_data.exists():
-                    # 分析策略结果
-                    first_buy_point = float(signal.first_buy_point)
-                    second_buy_point = float(signal.second_buy_point)
-                    stop_loss_point = float(signal.stop_loss_point)
-                    take_profit_point = float(signal.take_profit_point)
-                    
-                    # ... 策略分析逻辑 ...
-                    # (这里使用你之前实现的策略分析逻辑)
-                    
-                    updated_count += 1
+            return "Not a trading day"
             
-            except Exception as e:
-                logger.error(f"分析策略 {signal.id} 时出错: {str(e)}")
-                continue
+        if BacktraderBacktestService is None:
+            logger.error("BacktraderBacktestService 未找到，无法执行分析")
+            return "Engine not found"
+            
+        # 使用 Backtrader 引擎分析所有活跃信号 (状态为 'L')
+        # 我们回溯过去120天，确保覆盖所有可能还在持仓的信号
+        start_date = today - timedelta(days=120)
         
-        logger.info(f"成功更新 {updated_count} 条策略记录")
-        return True
+        engine = BacktraderBacktestService()
+        result = engine.run_backtest(
+            strategy_name=f"每日自动分析_{today}",
+            start_date=start_date,
+            end_date=today,
+            status='L',  # ⭐ 关键：只分析进行中的信号
+            update_policy_status=True,  # ⭐ 关键：更新 PolicyDetails 状态
+            initial_capital=Decimal('1000000'),
+            capital_per_stock_ratio=Decimal('0.1')
+        )
+        
+        logger.info(f"每日策略分析完成: {result.get('message')}")
+        return result
         
     except Exception as e:
         logger.error(f"策略分析任务失败: {str(e)}")
+        logger.error(f"Traceback: {traceback.format_exc()}")
         return False
 
 @shared_task
@@ -317,7 +346,8 @@ def run_daily_analysis_chain():
         daily_data_update.s(),
         analyze_stock_patterns.s(),
         daily_strategy_analysis.s(),
-        daily_stats_analysis.s()
+        daily_stats_analysis.s(),
+        sync_to_notion.si()
     ).apply_async()
 
 @shared_task
@@ -335,17 +365,10 @@ def monitor_task_status():
 
 @shared_task
 def analyze_trading_signals_daily():
-    """每日自动分析交易信号
-    
-    功能说明：
-    1. 获取当前日期
-    2. 检查是否为交易日
-    3. 分析最近30天的交易信号
-    4. 记录分析结果
-    """
+    """每日自动分析交易信号 (Backtrader 引擎)"""
     try:
         # 获取当前日期
-        today = datetime.now().date()
+        today = timezone.now().date()
         
         # 检查是否为交易日
         trading_day = TradingCalendar.objects.filter(
@@ -360,26 +383,31 @@ def analyze_trading_signals_daily():
                 'message': f"{today} 不是交易日"
             }
         
-        # 计算分析日期范围
-        start_date = (today - timedelta(days=30)).strftime('%Y-%m-%d')
-        end_date = today.strftime('%Y-%m-%d')
-        
+        if BacktraderBacktestService is None:
+            logger.error("BacktraderBacktestService 未找到")
+            return {'status': 'error', 'message': 'Engine not found'}
+            
         # 执行分析
-        fetcher = StockDataFetcher()
-        result = fetcher.analyze_trading_signals(start_date, end_date)
+        engine = BacktraderBacktestService()
+        result = engine.run_backtest(
+            strategy_name=f"每日信号分析_{today}",
+            start_date=today - timedelta(days=60),
+            end_date=today,
+            status='L',
+            update_policy_status=True
+        )
         
-        # 记录分析结果
-        if result['status'] == 'success':
-            stats = result['stats']
-            logger.info(f"分析完成: 共处理 {stats['total']} 条信号")
-            logger.info(f"第一买点: {stats['first_buy']}")
-            logger.info(f"第二买点: {stats['second_buy']}")
-            logger.info(f"止盈: {stats['take_profit']}")
-            logger.info(f"止损: {stats['stop_loss']}")
-            logger.info(f"错误: {stats['errors']}")
-        else:
-            logger.error(f"分析失败: {result['message']}")
-        
+        # 发送 Telegram 通知
+        try:
+            if result.get('status') == 'SUCCESS':
+                msg = f"📊 **每日 Backtrader 信号分析报告**\n"
+                msg += f"日期: {today}\n"
+                msg += f"执行状态: 成功\n"
+                msg += f"更新信息: {result.get('message')}"
+                send_telegram_message(msg)
+        except Exception as tg_e:
+            logger.error(f"发送 Telegram 通知失败: {tg_e}")
+            
         return result
         
     except Exception as e:
@@ -391,17 +419,10 @@ def analyze_trading_signals_daily():
 
 @shared_task
 def analyze_trading_signals_weekly():
-    """每周自动分析交易信号
-    
-    功能说明：
-    1. 获取当前日期
-    2. 检查是否为交易日
-    3. 分析最近90天的交易信号
-    4. 记录分析结果
-    """
+    """每周自动分析交易信号 (Backtrader 引擎)"""
     try:
         # 获取当前日期
-        today = datetime.now().date()
+        today = timezone.now().date()
         
         # 检查是否为交易日
         trading_day = TradingCalendar.objects.filter(
@@ -416,25 +437,22 @@ def analyze_trading_signals_weekly():
                 'message': f"{today} 不是交易日"
             }
         
-        # 计算分析日期范围
-        start_date = (today - timedelta(days=90)).strftime('%Y-%m-%d')
-        end_date = today.strftime('%Y-%m-%d')
+        if BacktraderBacktestService is None:
+            logger.error("BacktraderBacktestService 未找到")
+            return {'status': 'error', 'message': 'Engine not found'}
+            
+        # 计算分析日期范围（每周分析回溯更久一些）
+        start_date = today - timedelta(days=180)
         
         # 执行分析
-        fetcher = StockDataFetcher()
-        result = fetcher.analyze_trading_signals(start_date, end_date)
-        
-        # 记录分析结果
-        if result['status'] == 'success':
-            stats = result['stats']
-            logger.info(f"周度分析完成: 共处理 {stats['total']} 条信号")
-            logger.info(f"第一买点: {stats['first_buy']}")
-            logger.info(f"第二买点: {stats['second_buy']}")
-            logger.info(f"止盈: {stats['take_profit']}")
-            logger.info(f"止损: {stats['stop_loss']}")
-            logger.info(f"错误: {stats['errors']}")
-        else:
-            logger.error(f"周度分析失败: {result['message']}")
+        engine = BacktraderBacktestService()
+        result = engine.run_backtest(
+            strategy_name=f"每周信号分析_{today}",
+            start_date=start_date,
+            end_date=today,
+            status='L',
+            update_policy_status=True
+        )
         
         return result
         
@@ -444,4 +462,49 @@ def analyze_trading_signals_weekly():
             'status': 'error',
             'message': str(e)
         }
+
+@shared_task
+def sync_to_notion(trade_date=None, *args, **kwargs):
+    """
+    将指定日期或当天的策略结果同步到 Notion
+    """
+    logger.info("开始执行 Notion 策略同步任务")
+    try:
+        from basic.services.notion_service import NotionSyncService
+        from basic.models import PolicyDetails
+        from django.db.models import Q
+        
+        if trade_date is None:
+            # 同步今天的全部策略结果，以及当前状态为进行中（L）的全部策略记录
+            today = timezone.now().date()
+            queryset = PolicyDetails.objects.filter(
+                Q(date=today) | Q(current_status='L')
+            )
+        else:
+            if isinstance(trade_date, str):
+                trade_date = datetime.strptime(trade_date, '%Y-%m-%d').date()
+            queryset = PolicyDetails.objects.filter(date=trade_date)
+            
+        service = NotionSyncService()
+        success_count = 0
+        total_count = queryset.count()
+        
+        for policy in queryset:
+            try:
+                if service.sync_policy_to_notion(policy):
+                    success_count += 1
+            except Exception as item_error:
+                logger.error(f"同步单条策略 {policy.id} 出错: {item_error}")
+                
+        msg = f"📤 **Notion 策略同步完成**\n"
+        msg += f"成功同步: {success_count}/{total_count} 条策略记录"
+        send_telegram_message(msg)
+        
+        logger.info(f"Notion 同步任务完成: {success_count}/{total_count} 同步成功。")
+        return f"Synced {success_count}/{total_count} records"
+    except Exception as e:
+        logger.error(f"Notion 同步任务发生异常: {str(e)}")
+        logger.error(f"Traceback: {traceback.format_exc()}")
+        return f"Error: {str(e)}"
+
 

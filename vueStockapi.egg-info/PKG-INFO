@@ -26,6 +26,7 @@ Requires-Dist: uwsgi>=2.0.31
 Requires-Dist: drf-spectacular-sidecar>=2026.1.1
 Requires-Dist: djangorestframework-simplejwt>=5.5.1
 Requires-Dist: python-telegram-bot>=22.7
+Requires-Dist: geoip2>=5.3.0
 Provides-Extra: dev
 Requires-Dist: pytest>=7.4; extra == "dev"
 Requires-Dist: pytest-django>=4.5; extra == "dev"

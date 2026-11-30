@@ -48,8 +48,10 @@ def fetch_and_save_stock_data():
             
             if created:
                 print(f"新股票 {row['name']} ({row['ts_code']}) 已添加到数据库")
-            else:
-                print(f"股票 {row['name']} ({row['ts_code']}) 已存在")
+            elif stock_data.name != row['name']:
+                stock_data.name = row['name']
+                stock_data.save()
+                print(f"股票 {row['ts_code']} 名称已更新为 {row['name']}")
 
 
 class StockDataFetcher:
@@ -374,6 +376,9 @@ class StockDataFetcher:
                 
                 # 6. 添加stock对象到DataFrame
                 df['stock'] = df['ts_code'].map(codes_map)
+
+                # 剔除 ST 股票
+                df = df[~df['stock'].apply(lambda x: x and 'ST' in x.name)]
                 
                 # 7. 记录处理信息
                 print("数据处理完成：")

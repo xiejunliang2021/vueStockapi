@@ -16,6 +16,7 @@ from django.conf import settings
 import logging
 from celery.schedules import crontab
 from celery.signals import task_failure, worker_ready, worker_process_init
+from utils.telegram import send_telegram_message
 from django.db import close_old_connections
 from celery.exceptions import MaxRetriesExceededError
 from django.utils import timezone
@@ -62,6 +63,11 @@ app.conf.beat_schedule = {
         'schedule': crontab(hour=15, minute=30),  # 每天15:30执行
         'options': {'expires': 3600}  # 任务过期时间
     },
+    'sync-to-notion': {
+        'task': 'basic.tasks.sync_to_notion',
+        'schedule': crontab(hour=17, minute=30),  # 每天17:30同步策略数据到Notion
+        'options': {'expires': 3600}
+    },
     'analyze-trading-signals-weekly': {
         'task': 'basic.tasks.analyze_trading_signals_weekly',
         'schedule': crontab(day_of_week='fri', hour=15, minute=30),  # 每周五15:30执行
@@ -77,6 +83,14 @@ def debug_task(self):
 def handle_task_failure(sender=None, task_id=None, exception=None, **kwargs):
     """处理任务失败的回调"""
     logger.error(f'Task {task_id} failed: {exception}')
+    try:
+        msg = f"❌ **Celery 任务执行失败**\n"
+        msg += f"任务 ID: {task_id}\n"
+        msg += f"发送者: {sender}\n"
+        msg += f"异常: {exception}"
+        send_telegram_message(msg)
+    except Exception as tg_e:
+        logger.error(f"发送任务失败通知到 Telegram 报错: {tg_e}")
 
 # 修改 app 配置
 app.conf.update(
