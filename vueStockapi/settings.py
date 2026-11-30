@@ -343,6 +343,9 @@ CORS_EXPOSE_HEADERS = [
 CELERY_BROKER_POOL_LIMIT = 10  # 限制连接池大小
 CELERY_TASK_ACKS_LATE = True   # 任务完成后再确认
 CELERY_WORKER_PREFETCH_MULTIPLIER = 1  # 限制预取任务数
+CELERY_TASK_ROUTES = {
+    'backtest.tasks.run_portfolio_backtest': {'queue': 'backtest'},
+}
 
 # 添加 Celery Beat 特定配置
 DJANGO_CELERY_BEAT_TZ_AWARE = False

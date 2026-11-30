@@ -4,7 +4,7 @@ from datetime import datetime
 
 # 从 Django 环境中导入模型
 from basic.models import StockDailyData, Code
-from .models import BacktestResult
+from .models import PortfolioBacktest
 
 # 导入策略
 from .strategies import PointBasedStrategy

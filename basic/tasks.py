@@ -240,46 +240,26 @@ def analyze_stock_patterns():
 
 @shared_task
 def daily_strategy_analysis():
-    """每日策略分析（使用 Backtrader 引擎）"""
-    logger.info("开始执行每日策略分析 (Backtrader 引擎)")
+    """每日策略信号跟踪（不受模拟组合资金上限约束，精准更新全市场活跃 PolicyDetails）"""
+    logger.info("开始执行每日策略信号跟踪")
     try:
-        # 获取当前日期
         today = timezone.now().date()
-        
-        # 检查是否为交易日
         trading_day = TradingCalendar.objects.filter(
             date=today,
             is_trading_day=True
         ).exists()
-        
+
         if not trading_day:
             logger.info(f"{today} 不是交易日，跳过分析")
             return "Not a trading day"
-            
-        if BacktraderBacktestService is None:
-            logger.error("BacktraderBacktestService 未找到，无法执行分析")
-            return "Engine not found"
-            
-        # 使用 Backtrader 引擎分析所有活跃信号 (状态为 'L')
-        # 我们回溯过去120天，确保覆盖所有可能还在持仓的信号
-        start_date = today - timedelta(days=120)
-        
-        engine = BacktraderBacktestService()
-        result = engine.run_backtest(
-            strategy_name=f"每日自动分析_{today}",
-            start_date=start_date,
-            end_date=today,
-            status='L',  # ⭐ 关键：只分析进行中的信号
-            update_policy_status=True,  # ⭐ 关键：更新 PolicyDetails 状态
-            initial_capital=Decimal('1000000'),
-            capital_per_stock_ratio=Decimal('0.1')
-        )
-        
-        logger.info(f"每日策略分析完成: {result.get('message')}")
-        return result
-        
+
+        from basic.services.strategy_service import StrategyService
+        summary = StrategyService(db_alias='default').track_active_signals(as_of_date=today)
+        logger.info(f"每日策略信号跟踪完成: {summary}")
+        return {'status': 'SUCCESS', 'summary': summary}
+
     except Exception as e:
-        logger.error(f"策略分析任务失败: {str(e)}")
+        logger.error(f"策略信号跟踪任务失败: {str(e)}")
         logger.error(f"Traceback: {traceback.format_exc()}")
         return False
 
@@ -365,103 +345,49 @@ def monitor_task_status():
 
 @shared_task
 def analyze_trading_signals_daily():
-    """每日自动分析交易信号 (Backtrader 引擎)"""
+    """兼容入口：委托给无资金约束的策略信号跟踪器（不再占用 PortfolioBacktest）"""
     try:
-        # 获取当前日期
         today = timezone.now().date()
-        
-        # 检查是否为交易日
         trading_day = TradingCalendar.objects.filter(
             date=today,
             is_trading_day=True
         ).exists()
-        
+
         if not trading_day:
-            logger.info(f"{today} 不是交易日，跳过分析")
-            return {
-                'status': 'skipped',
-                'message': f"{today} 不是交易日"
-            }
-        
-        if BacktraderBacktestService is None:
-            logger.error("BacktraderBacktestService 未找到")
-            return {'status': 'error', 'message': 'Engine not found'}
-            
-        # 执行分析
-        engine = BacktraderBacktestService()
-        result = engine.run_backtest(
-            strategy_name=f"每日信号分析_{today}",
-            start_date=today - timedelta(days=60),
-            end_date=today,
-            status='L',
-            update_policy_status=True
-        )
-        
-        # 发送 Telegram 通知
-        try:
-            if result.get('status') == 'SUCCESS':
-                msg = f"📊 **每日 Backtrader 信号分析报告**\n"
-                msg += f"日期: {today}\n"
-                msg += f"执行状态: 成功\n"
-                msg += f"更新信息: {result.get('message')}"
-                send_telegram_message(msg)
-        except Exception as tg_e:
-            logger.error(f"发送 Telegram 通知失败: {tg_e}")
-            
-        return result
-        
+            return {'status': 'skipped', 'message': f"{today} 不是交易日"}
+
+        from basic.services.strategy_service import StrategyService
+        summary = StrategyService(db_alias='default').track_active_signals(as_of_date=today)
+        return {'status': 'SUCCESS', 'summary': summary}
+
     except Exception as e:
         logger.error(f"自动分析交易信号失败: {str(e)}")
-        return {
-            'status': 'error',
-            'message': str(e)
-        }
+        return {'status': 'error', 'message': str(e)}
+
 
 @shared_task
 def analyze_trading_signals_weekly():
-    """每周自动分析交易信号 (Backtrader 引擎)"""
+    """兼容入口：每周复核更长窗口的活跃信号（不再占用 PortfolioBacktest）"""
     try:
-        # 获取当前日期
         today = timezone.now().date()
-        
-        # 检查是否为交易日
         trading_day = TradingCalendar.objects.filter(
             date=today,
             is_trading_day=True
         ).exists()
-        
+
         if not trading_day:
-            logger.info(f"{today} 不是交易日，跳过分析")
-            return {
-                'status': 'skipped',
-                'message': f"{today} 不是交易日"
-            }
-        
-        if BacktraderBacktestService is None:
-            logger.error("BacktraderBacktestService 未找到")
-            return {'status': 'error', 'message': 'Engine not found'}
-            
-        # 计算分析日期范围（每周分析回溯更久一些）
-        start_date = today - timedelta(days=180)
-        
-        # 执行分析
-        engine = BacktraderBacktestService()
-        result = engine.run_backtest(
-            strategy_name=f"每周信号分析_{today}",
-            start_date=start_date,
-            end_date=today,
-            status='L',
-            update_policy_status=True
+            return {'status': 'skipped', 'message': f"{today} 不是交易日"}
+
+        from basic.services.strategy_service import StrategyService
+        summary = StrategyService(db_alias='default').track_active_signals(
+            as_of_date=today,
+            lookback_days=180,
         )
-        
-        return result
-        
+        return {'status': 'SUCCESS', 'summary': summary}
+
     except Exception as e:
         logger.error(f"自动周度分析交易信号失败: {str(e)}")
-        return {
-            'status': 'error',
-            'message': str(e)
-        }
+        return {'status': 'error', 'message': str(e)}
 
 @shared_task
 def sync_to_notion(trade_date=None, *args, **kwargs):

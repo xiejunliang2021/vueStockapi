@@ -10,10 +10,46 @@ from decimal import Decimal
 
 logger = logging.getLogger(__name__)
 
+ORACLE_IN_CHUNK_SIZE = 800
+
+
+def _chunked(items: List[str], size: int = ORACLE_IN_CHUNK_SIZE):
+    """将列表按指定大小分片，避免 Oracle ORA-01795 (IN 子句超过 1000 项)"""
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
+
+
+def _build_in_q(field_name: str, values: List[str]) -> Q:
+    """构建分片 IN 查询条件，规避 Oracle ORA-01795"""
+    q = Q()
+    for chunk in _chunked(list(values)):
+        q |= Q(**{f"{field_name}__in": chunk})
+    return q
+
+
+def _is_tradable_buy(bar: Dict) -> bool:
+    """检查当日是否可买入：未停牌（成交量>0）且非一字涨停"""
+    if not bar or bar.get('volume', 0) <= 0:
+        return False
+    up_limit = bar.get('up_limit', 0) or 0
+    if up_limit > 0 and bar.get('high', 0) == bar.get('low', 0) and bar.get('low', 0) >= up_limit - 1e-4:
+        return False
+    return True
+
+
+def _is_tradable_sell(bar: Dict) -> bool:
+    """检查当日是否可卖出：未停牌（成交量>0）且非一字跌停"""
+    if not bar or bar.get('volume', 0) <= 0:
+        return False
+    down_limit = bar.get('down_limit', 0) or 0
+    if down_limit > 0 and bar.get('high', 0) == bar.get('low', 0) and bar.get('high', 0) <= down_limit + 1e-4:
+        return False
+    return True
+
 
 class StrategySignal:
     """策略信号数据传输对象（DTO）"""
-    
+
     def __init__(self, signal_dict):
         self.stock_code = signal_dict['stock_code']
         self.stock_name = signal_dict['stock_name']
@@ -24,7 +60,7 @@ class StrategySignal:
         self.take_profit_point = Decimal(str(signal_dict['take_profit_point']))
         self.strategy_type = signal_dict.get('strategy_type', '龙回头')
         self.policy_id = signal_dict.get('policy_id')
-        
+
     def to_dict(self):
         return {
             'stock_code': self.stock_code,
@@ -40,10 +76,10 @@ class StrategySignal:
 
 class StrategyService:
     """策略服务类"""
-    
-    def __init__(self, db_alias='default'):
+
+    def __init__(self, db_alias: str = 'default'):
         self.db_alias = db_alias
-    
+
     def get_signals_for_backtest(
         self,
         start_date: Optional[date] = None,
@@ -51,71 +87,58 @@ class StrategyService:
         strategy_type: Optional[str] = None,
         status: Optional[str] = None,
         stock_codes: Optional[List[str]] = None,
+        stock_code: Optional[str] = None,
         exclude_st: bool = True,
         exclude_cyb: bool = True,
         limit: Optional[int] = None
     ) -> List[StrategySignal]:
         """
-        获取回测所需的策略信号
-        
-        Args:
-            start_date: 开始日期
-            end_date: 结束日期
-            strategy_type: 策略类型（可选）
-            status: 策略状态（可选，如 'L' 表示进行中）
-            stock_codes: 指定股票代码列表（可选）
-            exclude_st: 是否排除ST股票
-            exclude_cyb: 是否排除创业板
-            limit: 限制返回数量
-            
-        Returns:
-            策略信号列表
+        获取回测所需的策略信号（数据库端关联过滤，避免 ORA-01795）
         """
-        logger.info(f"获取策略信号: {start_date} 到 {end_date}, 状态: {status}")
-        
-        # 构建查询条件
+        logger.info(f"获取策略信号: {start_date} 到 {end_date}, 状态: {status}, db={self.db_alias}")
+
         query = Q()
-        
+
         if start_date and end_date:
             query &= Q(date__range=(start_date, end_date))
         elif start_date:
             query &= Q(date__gte=start_date)
         elif end_date:
             query &= Q(date__lte=end_date)
-            
+
         if strategy_type and strategy_type != '全部':
             query &= Q(strategy_type=strategy_type)
-            
+
         if status:
             query &= Q(current_status=status)
-        
+
+        if stock_code:
+            query &= Q(stock__ts_code=stock_code)
+
         if stock_codes:
-            query &= Q(stock__ts_code__in=stock_codes)
-        
-        # 排除股票
-        excluded_codes = set()
+            query &= _build_in_q('stock__ts_code', list(stock_codes))
+
         if exclude_st:
-            st_codes = Code.objects.filter(name__icontains='ST').values_list('ts_code', flat=True)
-            excluded_codes.update(st_codes)
-            logger.info(f"排除ST股票: {len(st_codes)}只")
-        
+            query &= ~Q(stock__name__icontains='ST')
+
         if exclude_cyb:
-            cyb_codes = Code.objects.filter(ts_code__startswith='300').values_list('ts_code', flat=True)
-            excluded_codes.update(cyb_codes)
-            logger.info(f"排除创业板股票: {len(cyb_codes)}只")
-        
-        if excluded_codes:
-            query &= ~Q(stock__ts_code__in=excluded_codes)
-        
-        # 查询策略详情
-        signals_qs = PolicyDetails.objects.using(self.db_alias).filter(query)\
-            .select_related('stock')\
+            # 统一排除创业板(300/301)、科创板(688)及北交所(.BJ)
+            query &= ~(
+                Q(stock__ts_code__startswith='30')
+                | Q(stock__ts_code__startswith='688')
+                | Q(stock__ts_code__endswith='.BJ')
+            )
+
+        signals_qs = (
+            PolicyDetails.objects.using(self.db_alias)
+            .filter(query)
+            .select_related('stock')
             .order_by('date')
-        
-        signal_count = signals_qs.count()
-        logger.info(f"找到 {signal_count} 个策略信号")
-        
-        # 转换为DTO
+        )
+
+        if limit:
+            signals_qs = signals_qs[:limit]
+
         signals = []
         for policy in signals_qs:
             signal_dict = {
@@ -130,9 +153,10 @@ class StrategyService:
                 'policy_id': policy.id,
             }
             signals.append(StrategySignal(signal_dict))
-        
+
+        logger.info(f"找到 {len(signals)} 个策略信号")
         return signals
-    
+
     def get_price_data(
         self,
         stock_codes: List[str],
@@ -140,38 +164,191 @@ class StrategyService:
         end_date: date
     ) -> Dict[date, Dict[str, Dict]]:
         """
-        获取指定股票在指定时间范围的价格数据
-        
+        获取指定股票在指定时间范围的完整 OHLCV + 涨跌停价格数据（分片查询规避 ORA-01795）
+
         Returns:
-            {date: {stock_code: {'close': price, 'high': price, 'low': price}}}
+            {date: {stock_code: {'open', 'high', 'low', 'close', 'volume', 'up_limit', 'down_limit'}}}
         """
-        logger.info(f"获取 {len(stock_codes)} 只股票的价格数据")
-        
-        daily_data = StockDailyData.objects.filter(
-            stock__ts_code__in=stock_codes,
-            trade_date__range=(start_date, end_date)
-        ).values('trade_date', 'stock__ts_code', 'close', 'high', 'low')
-        
-        # 转换为嵌套字典
-        price_map = {}
+        unique_codes = list(dict.fromkeys(stock_codes))
+        if not unique_codes:
+            return {}
+
+        logger.info(f"获取 {len(unique_codes)} 只股票的价格数据 ({start_date} ~ {end_date}, db={self.db_alias})")
+
+        price_map: Dict[date, Dict[str, Dict]] = {}
         record_count = 0
-        for record in daily_data:
-            trade_date = record['trade_date']
-            stock_code = record['stock__ts_code']
-            
-            if trade_date not in price_map:
-                price_map[trade_date] = {}
-            
-            price_map[trade_date][stock_code] = {
-                'close': float(record['close']),
-                'high': float(record['high']),
-                'low': float(record['low']),
-            }
-            record_count += 1
-        
+
+        for chunk in _chunked(unique_codes):
+            daily_data = (
+                StockDailyData.objects.using(self.db_alias)
+                .filter(
+                    stock__ts_code__in=chunk,
+                    trade_date__range=(start_date, end_date),
+                )
+                .values(
+                    'trade_date',
+                    'stock__ts_code',
+                    'open',
+                    'high',
+                    'low',
+                    'close',
+                    'volume',
+                    'up_limit',
+                    'down_limit',
+                )
+            )
+
+            for record in daily_data:
+                trade_date = record['trade_date']
+                stock_code = record['stock__ts_code']
+
+                if trade_date not in price_map:
+                    price_map[trade_date] = {}
+
+                price_map[trade_date][stock_code] = {
+                    'open': float(record['open']),
+                    'high': float(record['high']),
+                    'low': float(record['low']),
+                    'close': float(record['close']),
+                    'volume': int(record['volume'] or 0),
+                    'up_limit': float(record['up_limit'] or 0),
+                    'down_limit': float(record['down_limit'] or 0),
+                }
+                record_count += 1
+
         logger.info(f"获取到 {record_count} 条价格记录，覆盖 {len(price_map)} 个交易日")
         return price_map
-    
+
+    def track_active_signals(
+        self,
+        as_of_date: date,
+        lookback_days: int = 120,
+        buy_timeout_days: int = 10,
+        hold_timeout_days: int = 60,
+    ) -> Dict[str, int]:
+        """
+        独立且不受模拟资金约束的活跃信号跟踪器（仅供每日收盘后定时任务使用）。
+        批量读取活跃 PolicyDetails('L') 与区间日线，精准更新买卖点时间与最终状态。
+        """
+        start_window = as_of_date - timedelta(days=lookback_days)
+        active_policies = list(
+            PolicyDetails.objects.using(self.db_alias)
+            .filter(current_status='L', date__gte=start_window, date__lte=as_of_date)
+            .select_related('stock')
+            .order_by('date')
+        )
+
+        if not active_policies:
+            logger.info("没有需要跟踪的活跃 PolicyDetails 记录")
+            return {'total': 0, 'updated': 0, 'succeeded': 0, 'failed': 0}
+
+        stock_codes = list({p.stock.ts_code for p in active_policies})
+        min_date = min(p.date for p in active_policies)
+        price_map = self.get_price_data(stock_codes, min_date, as_of_date)
+        trading_days = sorted(price_map.keys())
+
+        updated = 0
+        succeeded = 0
+        failed = 0
+
+        for policy in active_policies:
+            code = policy.stock.ts_code
+            signal_date = policy.date
+            buy_deadline = signal_date + timedelta(days=buy_timeout_days)
+            first_buy_pt = float(policy.first_buy_point)
+            second_buy_pt = float(policy.second_buy_point or 0)
+            stop_loss_pt = float(policy.stop_loss_point)
+            take_profit_pt = float(policy.take_profit_point)
+
+            entry_date = policy.first_buy_time
+            entry_price = float(policy.holding_price) if policy.holding_price and policy.holding_price > 0 else None
+            second_buy_date = policy.second_buy_time
+            changed = False
+
+            for trade_date in trading_days:
+                if trade_date <= signal_date:
+                    continue
+                bar = price_map.get(trade_date, {}).get(code)
+                if not bar:
+                    continue
+
+                if entry_date is None:
+                    if trade_date > buy_deadline:
+                        policy.current_status = 'F'
+                        policy.holding_profit = Decimal('0')
+                        changed = True
+                        failed += 1
+                        break
+
+                    if bar['low'] <= first_buy_pt and _is_tradable_buy(bar):
+                        fill_price = bar['open'] if bar['open'] <= first_buy_pt else first_buy_pt
+                        entry_date = trade_date
+                        entry_price = fill_price
+                        policy.first_buy_time = trade_date
+                        policy.holding_price = Decimal(str(round(fill_price, 2)))
+                        changed = True
+                    continue
+
+                # 已买入后，严格 T+1：买入次日起检查卖出/加仓
+                if trade_date <= entry_date:
+                    continue
+
+                if second_buy_pt > 0 and second_buy_date is None and bar['low'] <= second_buy_pt and _is_tradable_buy(bar):
+                    second_buy_date = trade_date
+                    policy.second_buy_time = trade_date
+                    changed = True
+
+                # 止损优先于止盈，避免乐观偏差
+                sell_reason = None
+                sell_price = None
+                if bar['low'] <= stop_loss_pt:
+                    sell_reason = 'stop_loss'
+                    sell_price = bar['open'] if bar['open'] <= stop_loss_pt else stop_loss_pt
+                elif bar['high'] >= take_profit_pt:
+                    sell_reason = 'take_profit'
+                    sell_price = bar['open'] if bar['open'] >= take_profit_pt else take_profit_pt
+                elif (trade_date - entry_date).days >= hold_timeout_days:
+                    sell_reason = 'timeout'
+                    sell_price = bar['close']
+
+                if sell_reason and _is_tradable_sell(bar):
+                    profit_pct = ((sell_price / entry_price) - 1.0) * 100.0 if entry_price else 0.0
+                    policy.holding_profit = Decimal(str(round(profit_pct, 2)))
+                    if sell_reason == 'take_profit':
+                        policy.take_profit_time = trade_date
+                        policy.current_status = 'S'
+                        succeeded += 1
+                    else:
+                        if sell_reason == 'stop_loss':
+                            policy.stop_loss_time = trade_date
+                        policy.current_status = 'F'
+                        failed += 1
+                    changed = True
+                    break
+
+            # 若仍未买入且截止日期已过
+            if entry_date is None and policy.current_status == 'L' and as_of_date > buy_deadline:
+                policy.current_status = 'F'
+                policy.holding_profit = Decimal('0')
+                changed = True
+                failed += 1
+
+            if changed:
+                try:
+                    policy.save(using=self.db_alias)
+                    updated += 1
+                except Exception as exc:
+                    logger.error(f"保存策略跟踪状态失败 ({code} @ {signal_date}): {exc}")
+
+        summary = {
+            'total': len(active_policies),
+            'updated': updated,
+            'succeeded': succeeded,
+            'failed': failed,
+        }
+        logger.info(f"活跃信号跟踪完成: {summary}")
+        return summary
+
     def update_strategy_result(
         self,
         stock_code: str,
@@ -181,61 +358,42 @@ class StrategyService:
         profit_rate: Optional[float] = None
     ):
         """
-        更新策略执行结果
-        
-        Args:
-            stock_code: 股票代码
-            signal_date: 信号日期
-            result_type: 结果类型 ('first_buy', 'second_buy', 'take_profit', 'stop_loss', 'timeout')
-            execution_date: 执行日期
-            profit_rate: 盈利率
+        更新单条策略执行结果（保留用于显式信号维护，回测默认不再调用以免污染线上表）
         """
         try:
-            # 尝试获取并更新策略
-            from django.db import connection
-            
-            # 确保Oracle连接是活跃的
-            if self.db_alias == 'default':
-                try:
-                    connection.ensure_connection()
-                except Exception as conn_err:
-                    logger.warning(f"数据库连接检查失败，尝试重连: {conn_err}")
-                    connection.close()
-                    connection.connect()
-            
+            from django.db import connections
+
+            conn = connections[self.db_alias]
+            try:
+                conn.ensure_connection()
+            except Exception as conn_err:
+                logger.warning(f"数据库连接检查失败，尝试重连: {conn_err}")
+                conn.close()
+                conn.connect()
+
             policy = PolicyDetails.objects.using(self.db_alias).get(
                 stock__ts_code=stock_code,
                 date=signal_date
             )
-            
-            # 更新对应的执行时间
+
             if result_type == 'first_buy':
                 policy.first_buy_time = execution_date
-                logger.info(f"更新策略 {stock_code} 第一买点时间: {execution_date}")
             elif result_type == 'second_buy':
                 policy.second_buy_time = execution_date
-                logger.info(f"更新策略 {stock_code} 第二买点时间: {execution_date}")
             elif result_type == 'take_profit':
                 policy.take_profit_time = execution_date
                 policy.current_status = 'S'
-                logger.info(f"更新策略 {stock_code} 止盈时间: {execution_date}")
             elif result_type in ['stop_loss', 'timeout']:
                 if result_type == 'stop_loss':
                     policy.stop_loss_time = execution_date
                 policy.current_status = 'F'
-                logger.info(f"更新策略 {stock_code} 止损/超时: {execution_date}")
-            
-            # 更新盈利情况
+
             if profit_rate is not None:
                 policy.holding_profit = Decimal(str(profit_rate * 100))
-            
-            policy.save()
-            
+
+            policy.save(using=self.db_alias)
+
         except PolicyDetails.DoesNotExist:
             logger.warning(f"策略不存在: {stock_code} @ {signal_date}")
         except Exception as e:
-            # 数据库连接错误不应该中断回测
             logger.error(f"更新策略结果失败: {e}")
-            if 'not connected' in str(e).lower():
-                logger.error("数据库连接已断开，跳过策略状态更新")
-            # 不抛出异常，让回测继续

@@ -1,0 +1,15 @@
+[Unit]
+Description=Celery Backtest CPU Worker (prefork) for vueStockapi
+After=network.target redis.service
+
+[Service]
+User=opc
+Group=opc
+WorkingDirectory=/home/opc/vueStockapi
+EnvironmentFile=/home/opc/vueStockapi/.env
+Environment="TNS_ADMIN=/home/opc/oracle_wallet"
+ExecStart=/home/opc/vueStockapi/.venv/bin/celery -A vueStockapi worker -Q backtest -P prefork -c 2 -n backtest-worker@%%h --loglevel=INFO
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

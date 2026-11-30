@@ -1,250 +1,300 @@
 """
-基于Backtrader的回测策略实现
+基于Backtrader的龙回头策略实现
 """
-import backtrader as bt
-from datetime import datetime, timedelta
+from datetime import timedelta
 from decimal import Decimal
 import logging
+import backtrader as bt
+
+from .data_feeds import AStockPandasData
 
 logger = logging.getLogger(__name__)
+
+# 保持向后兼容的别名
+PandasData = AStockPandasData
 
 
 class DragonTurnBacktraderStrategy(bt.Strategy):
     """
-    龙回头策略 - Backtrader版本
-    
-    策略逻辑：
-    1. 根据信号的第一买点买入
-    2. 设置止盈点和止损点
-    3. 持仓超时强制平仓
+    龙回头策略 - Backtrader 多标的组合版
+
+    核心交易规则：
+    1. 无未来函数：signal_date 收盘后生成信号，仅允许在 (signal_date, signal_date + buy_timeout_days] 且 <= end_date 买入
+    2. 限价撮合：低开(open <= buy_point)按开盘价成交，否则盘中触及按买点限价成交
+    3. 严格 T+1：买入当日不可卖出
+    4. 保守止盈止损：同一K线同时触发止损和止盈时止损优先；跳空穿透则按开盘价，否则按触发价
+    5. 超时与期末强平：达到 hold_timeout_days 或回测数据最后一日按收盘价强平
+    6. 精确记录真实成交股数、均价与费后收益率
     """
-    
+
     params = (
-        ('signal_data', None),  # 策略信号数据 {date: [signals]}
-        ('hold_timeout_days', 60),  # 最大持仓天数
-        ('capital_per_stock_ratio', 0.1),  # 单只股票资金占比
-        ('update_callback', None),  # 策略结果更新回调
+        ('signal_data', None),             # {signal_date: [StrategySignal]}
+        ('buy_timeout_days', 10),          # 买点有效窗口（自然日）
+        ('hold_timeout_days', 60),         # 最大持仓天数（自然日）
+        ('capital_per_stock_ratio', 0.1),  # 单只股票目标资金占比
+        ('commission', 0.0003),            # 佣金率（用于下单前资金预留估算）
+        ('start_date', None),              # 买入区间起
+        ('end_date', None),                # 买入区间止
     )
-    
+
     def __init__(self):
-        """初始化策略"""
-        self.orders = {}  # {data._name: order}
-        self.positions_info = {}  # {data._name: {'entry_date': date, 'signal': signal}}
-        self.trade_logs = []  # 交易记录
-        
-        logger.info("策略初始化完成")
-        logger.info(f"持仓超时: {self.p.hold_timeout_days}天")
-        logger.info(f"单票比例: {self.p.capital_per_stock_ratio * 100}%")
-    
-    def log(self, txt, dt=None):
-        """日志记录"""
-        dt = dt or self.datas[0].datetime.date(0)
-        logger.info(f'{dt.isoformat()} {txt}')
-    
+        self.data_by_name = {d._name: d for d in self.datas}
+        self.pending_signals = {}    # {stock_code: {'signal': StrategySignal, 'deadline': date}}
+        self.registered_keys = set() # {(stock_code, signal_date)}
+        self.active_orders = {}      # {stock_code: [orders]}
+        self.positions_info = {}     # {stock_code: {...}}
+        self.trade_logs = []
+        self.daily_values = []
+
+        # 将 signal_data 按信号日期有序整理，便于滚动激活
+        self.all_signals = []
+        if self.p.signal_data:
+            for sig_date in sorted(self.p.signal_data.keys()):
+                for sig in self.p.signal_data[sig_date]:
+                    self.all_signals.append(sig)
+
+        logger.info(
+            f"DragonTurnBacktraderStrategy 初始化完成 | "
+            f"信号数={len(self.all_signals)}, buy_timeout={self.p.buy_timeout_days}d, "
+            f"hold_timeout={self.p.hold_timeout_days}d"
+        )
+
+    def _activate_eligible_signals(self, current_date):
+        """激活满足 signal_date < current_date <= deadline 的待买信号"""
+        for sig in self.all_signals:
+            key = (sig.stock_code, sig.signal_date)
+            if key in self.registered_keys:
+                continue
+            if sig.signal_date >= current_date:
+                continue
+            deadline = sig.signal_date + timedelta(days=self.p.buy_timeout_days)
+            if self.p.end_date:
+                deadline = min(deadline, self.p.end_date)
+            if current_date > deadline:
+                self.registered_keys.add(key)
+                continue
+            # 若该股票当前未持仓且未在等待更早信号，则加入待买池
+            if sig.stock_code not in self.pending_signals and sig.stock_code not in self.positions_info:
+                self.pending_signals[sig.stock_code] = {
+                    'signal': sig,
+                    'deadline': deadline,
+                }
+                self.registered_keys.add(key)
+
+    def _cancel_day_orders(self, stock_code):
+        for order in self.active_orders.pop(stock_code, []):
+            if order.alive():
+                self.cancel(order)
+
+    def next_open(self):
+        current_date = self.datas[0].datetime.date(0)
+        self._activate_eligible_signals(current_date)
+
+        # 1. 为已有持仓（且满足 T+1）挂载当日止损/止盈/超时/期末平仓单
+        for stock_code, data in self.data_by_name.items():
+            pos = self.getposition(data)
+            if pos.size <= 0:
+                continue
+
+            pos_info = self.positions_info.get(stock_code)
+            if not pos_info or not pos_info.get('entry_date'):
+                continue
+
+            # 严格 T+1：买入当日不卖出
+            if current_date <= pos_info['entry_date']:
+                continue
+
+            signal = pos_info['signal']
+            days_held = (current_date - pos_info['entry_date']).days
+            is_timeout = days_held >= self.p.hold_timeout_days
+            is_last_bar = len(data) >= data.buflen()
+
+            stop_order = self.sell(
+                data=data,
+                size=pos.size,
+                price=float(signal.stop_loss_point),
+                exectype=bt.Order.Stop,
+            )
+            stop_order.info['sell_reason'] = 'stop_loss'
+
+            tp_order = self.sell(
+                data=data,
+                size=pos.size,
+                price=float(signal.take_profit_point),
+                exectype=bt.Order.Limit,
+                oco=stop_order,
+            )
+            tp_order.info['sell_reason'] = 'take_profit'
+
+            orders_for_stock = [stop_order, tp_order]
+
+            if is_timeout or is_last_bar:
+                close_reason = 'timeout' if is_timeout else 'end_of_backtest'
+                close_order = self.sell(
+                    data=data,
+                    size=pos.size,
+                    exectype=bt.Order.Close,
+                    oco=stop_order,
+                )
+                close_order.info['same_bar_close'] = True
+                close_order.info['sell_reason'] = close_reason
+                orders_for_stock.append(close_order)
+
+            self.active_orders[stock_code] = orders_for_stock
+
+        # 2. 检查待买信号并提交限价买单
+        available_cash = self.broker.getcash()
+        total_value = self.broker.getvalue()
+
+        for stock_code in list(self.pending_signals.keys()):
+            entry = self.pending_signals[stock_code]
+            if current_date > entry['deadline']:
+                self.pending_signals.pop(stock_code, None)
+                continue
+
+            data = self.data_by_name.get(stock_code)
+            if data is None or data.volume[0] <= 0:
+                continue
+
+            if self.getposition(data).size > 0 or stock_code in self.positions_info:
+                self.pending_signals.pop(stock_code, None)
+                continue
+
+            signal = entry['signal']
+            buy_price = float(signal.first_buy_point)
+            if buy_price <= 0:
+                self.pending_signals.pop(stock_code, None)
+                continue
+
+            target_amount = total_value * self.p.capital_per_stock_ratio
+            affordable_cash = available_cash / (1.0 + max(self.p.commission, 0.0005))
+            usable_amount = min(target_amount, affordable_cash)
+            size = int(usable_amount / buy_price // 100) * 100
+
+            if size >= 100:
+                order = self.buy(
+                    data=data,
+                    size=size,
+                    price=buy_price,
+                    exectype=bt.Order.Limit,
+                )
+                order.info['signal'] = signal
+                self.active_orders[stock_code] = [order]
+                available_cash -= size * buy_price * (1.0 + self.p.commission)
+
+    def next(self):
+        current_date = self.datas[0].datetime.date(0)
+
+        # 日末清理未成交的当日委托，并清理过期信号
+        for stock_code in list(self.active_orders.keys()):
+            self._cancel_day_orders(stock_code)
+
+        for stock_code in list(self.pending_signals.keys()):
+            if current_date >= self.pending_signals[stock_code]['deadline']:
+                self.pending_signals.pop(stock_code, None)
+
+        # 如果是最后一个bar仍持有头寸，按当日收盘价强制记录平仓（针对停牌等极少数未能走Broker成交的情况兜底）
+        for stock_code, data in self.data_by_name.items():
+            if len(data) >= data.buflen():
+                pos = self.getposition(data)
+                if pos.size > 0 and stock_code in self.positions_info:
+                    pos_info = self.positions_info.pop(stock_code)
+                    buy_qty = pos_info['buy_qty']
+                    buy_cost = pos_info['buy_cost']
+                    buy_price = buy_cost / buy_qty if buy_qty > 0 else float(pos.price)
+                    sell_price = float(data.close[0])
+                    gross = (sell_price - buy_price) * pos.size
+                    comm = max(sell_price * pos.size * self.p.commission, 5.0) + sell_price * pos.size * 0.0005
+                    net_profit = gross - pos_info['buy_comm'] - comm
+                    return_rate = (net_profit / buy_cost) if buy_cost > 0 else 0.0
+                    signal = pos_info['signal']
+                    self.trade_logs.append({
+                        'stock_code': stock_code,
+                        'buy_date': pos_info['entry_date'],
+                        'buy_price': Decimal(str(round(buy_price, 2))),
+                        'sell_date': current_date,
+                        'sell_price': Decimal(str(round(sell_price, 2))),
+                        'quantity': int(buy_qty),
+                        'profit': Decimal(str(round(net_profit, 2))),
+                        'return_rate': Decimal(str(round(return_rate, 4))),
+                        'sell_reason': 'end_of_backtest',
+                        'strategy_type': signal.strategy_type if signal else '龙回头',
+                        'hold_days': (current_date - pos_info['entry_date']).days,
+                    })
+
+        self.daily_values.append({
+            'date': current_date,
+            'value': self.broker.getvalue(),
+        })
+
     def notify_order(self, order):
-        """订单状态通知"""
         if order.status in [order.Submitted, order.Accepted]:
             return
-        
+
         data_name = order.data._name
-        
-        if order.status in [order.Completed]:
+
+        if order.status == order.Completed:
+            exec_date = order.data.datetime.date(0)
             if order.isbuy():
-                self.log(
-                    f'买入完成 {data_name}: '
-                    f'价格={order.executed.price:.2f}, '
-                    f'数量={order.executed.size:.0f}, '
-                    f'成本={order.executed.value:.2f}, '
-                    f'佣金={order.executed.comm:.2f}'
-                )
-                
-                # 记录持仓信息
-                current_date = self.datas[0].datetime.date(0)
-                if data_name in self.positions_info:
-                    self.positions_info[data_name]['entry_date'] = current_date
-                    
-                    # 更新策略结果（买入）
-                    if self.p.update_callback and 'signal' in self.positions_info[data_name]:
-                        signal = self.positions_info[data_name]['signal']
-                        try:
-                            self.p.update_callback(
-                                stock_code=signal.stock_code,
-                                signal_date=signal.signal_date,
-                                result_type='first_buy',
-                                execution_date=current_date
-                            )
-                        except Exception as e:
-                            logger.warning(f"更新策略状态失败: {e}")
-                        
+                qty = int(abs(order.executed.size))
+                cost = float(order.executed.price) * qty
+                signal = order.info.get('signal')
+                self.pending_signals.pop(data_name, None)
+                self.positions_info[data_name] = {
+                    'signal': signal,
+                    'entry_date': exec_date,
+                    'buy_qty': qty,
+                    'buy_cost': cost,
+                    'buy_comm': float(order.executed.comm),
+                    'sell_qty': 0,
+                    'sell_proceeds': 0.0,
+                    'sell_comm': 0.0,
+                    'sell_date': None,
+                    'sell_reason': 'timeout',
+                }
             elif order.issell():
-                self.log(
-                    f'卖出完成 {data_name}: '
-                    f'价格={order.executed.price:.2f}, '
-                    f'数量={order.executed.size:.0f}, '
-                    f'价值={order.executed.value:.2f}, '
-                    f'佣金={order.executed.comm:.2f}'
-                )
-                
-        elif order.status in [order.Canceled, order.Margin, order.Rejected]:
-            self.log(f'订单失败 {data_name}: {order.status}')
-        
-        # 清除订单
-        if data_name in self.orders:
-            self.orders.pop(data_name)
-    
+                pos_info = self.positions_info.get(data_name)
+                if pos_info is not None:
+                    qty = int(abs(order.executed.size))
+                    pos_info['sell_qty'] += qty
+                    pos_info['sell_proceeds'] += float(order.executed.price) * qty
+                    pos_info['sell_comm'] += float(order.executed.comm)
+                    pos_info['sell_date'] = exec_date
+                    pos_info['sell_reason'] = order.info.get('sell_reason', 'timeout')
+
     def notify_trade(self, trade):
-        """交易完成通知"""
         if not trade.isclosed:
             return
-        
+
         data_name = trade.data._name
-        
-        # 计算盈亏
-        profit = trade.pnl
-        profit_rate = trade.pnlcomm / trade.value if trade.value != 0 else 0
-        
-        self.log(
-            f'交易完成 {data_name}: '
-            f'总盈亏={profit:.2f}, '
-            f'净盈亏={trade.pnlcomm:.2f}, '
-            f'收益率={profit_rate*100:.2f}%'
-        )
-        
-        # 记录交易日志
-        if data_name in self.positions_info:
-            pos_info = self.positions_info[data_name]
-            current_date = self.datas[0].datetime.date(0)
-            
-            trade_log = {
-                'stock_code': data_name,
-                'buy_date': pos_info.get('entry_date'),
-                'buy_price': Decimal(str(trade.price)),
-                'sell_date': current_date,
-                'sell_price': Decimal(str(self.getdatabyname(data_name).close[0])),
-                'quantity': int(abs(trade.size)),
-                'profit': Decimal(str(trade.pnlcomm)),
-                'return_rate': Decimal(str(profit_rate)),
-                'sell_reason': pos_info.get('sell_reason', 'unknown'),
-                'strategy_type': pos_info.get('signal').strategy_type if 'signal' in pos_info else '龙回头',
-            }
-            self.trade_logs.append(trade_log)
-            
-            # 更新策略结果（卖出）
-            if self.p.update_callback and 'signal' in pos_info:
-                signal = pos_info['signal']
-                sell_reason = pos_info.get('sell_reason', 'unknown')
-                try:
-                    self.p.update_callback(
-                        stock_code=signal.stock_code,
-                        signal_date=signal.signal_date,
-                        result_type=sell_reason,
-                        execution_date=current_date,
-                        profit_rate=float(profit_rate)
-                    )
-                except Exception as e:
-                    logger.warning(f"更新策略状态失败: {e}")
-    
-    def next(self):
-        """每个交易日的策略逻辑"""
-        current_date = self.datas[0].datetime.date(0)
-        
-        # 1. 检查卖出条件（已持有的股票）
-        for data in self.datas:
-            data_name = data._name
-            position = self.getposition(data)
-            
-            if position.size > 0:  # 有持仓
-                # 获取持仓信息
-                pos_info = self.positions_info.get(data_name, {})
-                signal = pos_info.get('signal')
-                entry_date = pos_info.get('entry_date')
-                
-                if not signal or not entry_date:
-                    continue
-                
-                high = data.high[0]
-                low = data.low[0]
-                close = data.close[0]
-                
-                should_sell = False
-                sell_reason = ''
-                
-                # 检查持仓天数
-                days_held = (current_date - entry_date).days
-                if days_held >= self.p.hold_timeout_days:
-                    should_sell = True
-                    sell_reason = 'timeout'
-                # 检查止盈
-                elif high >= float(signal.take_profit_point):
-                    should_sell = True
-                    sell_reason = 'take_profit'
-                # 检查止损
-                elif low <= float(signal.stop_loss_point):
-                    should_sell = True
-                    sell_reason = 'stop_loss'
-                
-                if should_sell:
-                    self.log(f'触发卖出 {data_name}: {sell_reason}')
-                    pos_info['sell_reason'] = sell_reason
-                    self.close(data=data)
-        
-        # 2. 检查买入信号
-        if current_date in self.p.signal_data:
-            signals = self.p.signal_data[current_date]
-            
-            for signal in signals:
-                stock_code = signal.stock_code
-                
-                # 找到对应的数据
-                data = None
-                for d in self.datas:
-                    if d._name == stock_code:
-                        data = d
-                        break
-                
-                if not data:
-                    continue
-                
-                # 检查是否已经持有
-                position = self.getposition(data)
-                if position.size > 0:
-                    continue
-                
-                # 检查是否有未完成订单
-                if stock_code in self.orders:
-                    continue
-                
-                # 检查买入条件：最低价触及第一买点
-                low = data.low[0]
-                if low <= float(signal.first_buy_point):
-                    # 计算买入金额
-                    total_value = self.broker.getvalue()
-                    buy_amount = total_value * self.p.capital_per_stock_ratio
-                    
-                    # 计算买入数量（100股为一手）
-                    buy_price = float(signal.first_buy_point)
-                    size = int(buy_amount / buy_price / 100) * 100
-                    
-                    if size > 0:
-                        self.log(f'发送买入订单 {stock_code}: 价格={buy_price:.2f}, 数量={size}')
-                        order = self.buy(data=data, size=size, price=buy_price)
-                        self.orders[stock_code] = order
-                        
-                        # 记录持仓信息
-                        self.positions_info[stock_code] = {
-                            'signal': signal,
-                            'entry_date': current_date,
-                        }
+        pos_info = self.positions_info.pop(data_name, None)
+        if not pos_info:
+            return
 
+        buy_qty = pos_info.get('buy_qty', 0)
+        buy_cost = pos_info.get('buy_cost', 0.0)
+        sell_qty = pos_info.get('sell_qty', 0) or buy_qty
+        sell_proceeds = pos_info.get('sell_proceeds', 0.0)
 
-class PandasData(bt.feeds.PandasData):
-    """自定义Pandas数据源"""
-    params = (
-        ('datetime', None),
-        ('open', 'open'),
-        ('high', 'high'),
-        ('low', 'low'),
-        ('close', 'close'),
-        ('volume', 'volume'),
-        ('openinterest', -1),
-    )
+        buy_price = (buy_cost / buy_qty) if buy_qty > 0 else float(trade.price)
+        sell_price = (sell_proceeds / sell_qty) if sell_qty > 0 else float(trade.price)
+
+        net_profit = float(trade.pnlcomm)
+        profit_rate = (net_profit / buy_cost) if buy_cost > 0 else 0.0
+        buy_date = pos_info.get('entry_date') or bt.num2date(trade.dtopen).date()
+        sell_date = pos_info.get('sell_date') or bt.num2date(trade.dtclose).date()
+        signal = pos_info.get('signal')
+
+        self.trade_logs.append({
+            'stock_code': data_name,
+            'buy_date': buy_date,
+            'buy_price': Decimal(str(round(buy_price, 2))),
+            'sell_date': sell_date,
+            'sell_price': Decimal(str(round(sell_price, 2))),
+            'quantity': int(buy_qty),
+            'profit': Decimal(str(round(net_profit, 2))),
+            'return_rate': Decimal(str(round(profit_rate, 4))),
+            'sell_reason': pos_info.get('sell_reason', 'timeout'),
+            'strategy_type': signal.strategy_type if signal else '龙回头',
+            'hold_days': (sell_date - buy_date).days,
+        })

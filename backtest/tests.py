@@ -210,6 +210,7 @@ class StrategyServiceTest(TestCase):
 
 class BacktestServiceTest(TestCase):
     """回测服务测试"""
+    databases = {'default', 'mysql'}
     
     def setUp(self):
         """设置测试数据"""

@@ -82,28 +82,27 @@
 - **持仓控制**：同时持有多只股票
 - **现金管理**：买入扣款、卖出回款自动处理
 
-### 5. 风险控制
+### 5. 风险控制与 A 股交易约束
 
-- **止盈止损**：每个策略独立设定
-- **持仓超时**：`hold_timeout_days` 强制平仓
-- **股票过滤**：自动排除 ST、创业板（300开头）
-- **最大回撤**：实时监控组合最大回撤
+- **无未来函数**：`signal_date` 收盘后确认信号，仅在 `(signal_date, signal_date + buy_timeout_days]` 窗口内限价买入
+- **严格 T+1**：买入当日禁止触发卖出
+- **停牌与一字板拦截**：停牌（`volume <= 0`）、一字涨停无法买入，一字跌停无法卖出
+- **保守止盈止损**：同一 K 线同时穿透止盈止损时**止损优先**；持仓期末未平仓头寸按收盘价强制平仓（`end_of_backtest`）
+- **真实费率模型**（`ChinaStockCommission`）：双边券商佣金（含单笔最低 5 元）+ 卖出单边 0.05% 印花税 + 可配置滑点（`slippage`）
+- **股票过滤**：数据库端关联排除 ST、`300/301` 创业板、`688` 科创板与 `.BJ` 北交所标的，并对 `IN` 查询按 800 分片规避 Oracle `ORA-01795`
 
 ### 6. 绩效分析
 
 **组合指标**：
-- 最终资金 (`final_capital`)
-- 总盈利 (`total_profit`)
-- 总收益率 (`total_return`)
-- 最大回撤 (`max_drawdown`)
-- 最大盈利 (`max_profit`)
-- 胜率 (`win_rate`)
+- 最终资金 (`final_capital`)、总盈利 (`total_profit`)、总收益率 (`total_return`)
+- 年化收益率 (`annual_return`)、夏普比率 (`sharpe_ratio`)、卡玛比率 (`calmar_ratio`)、盈亏比 (`profit_factor`)
+- 最大回撤 (`max_drawdown`)、最大盈利 (`max_profit`)、胜率 (`win_rate`)
+- 每日净值与回撤序列 (`equity_curve`)
 
 **交易明细**：
-- 买入/卖出日期、价格
-- 持仓数量、天数
-- 单笔盈亏、收益率
-- 卖出原因（止盈/止损/超时）
+- 买入/卖出日期、均价、整手股数（100 的整数倍）
+- 持仓天数 (`hold_days`)、费后净盈亏 (`profit`)、收益率 (`return_rate`)
+- 统一英文卖出原因枚举：`take_profit`（止盈）/ `stop_loss`（止损）/ `timeout`（超时）/ `end_of_backtest`（期末平仓）
 
 ---
 
@@ -137,22 +136,23 @@
 
 ```
 backtest/
-├── models.py                    # 数据模型（回测结果、交易日志）
-├── views.py                     # API 视图
-├── tasks.py                     # Celery 异步任务
-├── serializers.py               # 请求/响应序列化器
+├── models.py                    # 数据模型（PortfolioBacktest, TradeLog）
+├── bt_common.py                 # A股佣金印花税模型、AStockBroker、绩效计算与事务持久化
+├── views.py                     # API 视图（提交/任务状态/列表/详情/交易明细/删除）
+├── tasks.py                     # Celery 异步任务（路由至 backtest 队列）
+├── serializers.py               # 请求/响应序列化器（列表/详情拆分）
 ├── urls.py                      # 路由配置
 ├── services/
-│   ├── backtest_service.py     # 自定义回测引擎
-│   ├── backtrader_service.py   # Backtrader 回测引擎
-│   └── oracle_data_service.py  # Oracle 数据源服务
-├── strategies.py                # Backtrader 基础策略
-├── strategies_backtrader.py    # 龙回头策略（Backtrader版）
-├── strategies_limit_break.py   # 连续涨停策略（Backtrader版）
-├── data_feeds.py               # 自定义数据源
-├── utils.py                    # 工具函数
-├── bt_test_01.py               # 独立测试脚本（连续涨停）
-└── tests.py                    # 单元测试
+│   ├── backtest_service.py      # 自定义回测引擎
+│   ├── backtrader_service.py    # Backtrader 引擎（龙回头 + 连续涨停共享资金池）
+│   ├── oracle_data_service.py   # Oracle 数据源服务（含精确涨跌停价与分片查询）
+│   └── tushare_data_service.py  # Tushare 前复权数据源（pro_bar + stk_limit）
+├── strategies_backtrader.py     # 龙回头策略（Backtrader 多标的版）
+├── strategies_limit_break.py    # 连续涨停策略（Backtrader 多标的共享资金池版）
+├── data_feeds.py                # 自定义数据源（含涨跌停价字段）
+├── migrations/                  # MySQL 迁移脚本（含 0002 模型升级与 0003 数据清洗）
+├── tests.py                     # 基础单元测试
+└── tests_comprehensive.py       # P0/P1/P2 全链路单元测试
 ```
 
 ### 核心类说明
@@ -193,15 +193,16 @@ redis-server.exe
 redis-server
 ```
 
-3. **启动 Celery Worker**
+3. **启动 Celery 回测专用 Worker（`prefork` 多进程池）**
 ```bash
-cd D:\xszr-stock\vueStockapi
-celery -A vueStockapi worker -l info -P eventlet
+cd /home/opc/vueStockapi
+./deploy/start_backtest_worker.sh
+# 或通过 systemd 服务 vuestock-backtest-celery.service 管理
 ```
 
-4. **（可选）启动 Celery Beat**
+4. **运行自动化测试（离线 SQLite + Mock）**
 ```bash
-celery -A vueStockapi beat -l info
+.venv/bin/python manage.py test backtest.tests backtest.tests_comprehensive --settings=vueStockapi.test_settings -v 1
 ```
 
 ### 第一次回测
@@ -277,37 +278,18 @@ curl -X POST http://127.0.0.1:8000/api/backtest/portfolio/run/ \
 }
 ```
 
-### 2. 查询回测结果
+### 2. 查询异步任务状态
 
-**端点**：`GET /api/backtest/portfolio/results/`
+**端点**：`GET /api/backtest/portfolio/task/<task_id>/`
 
-**查询参数**：
-- `strategy_name`: 策略名称过滤
-- `start_date`: 开始日期过滤
-- `end_date`: 结束日期过滤
+返回 `task_id`、`status`（`PENDING`/`RUNNING`/`SUCCESS`/`FAILURE`）、`result_id`、`error_message` 及成功后的指标摘要 `summary`。
 
-**响应示例**：
-```json
-[
-    {
-        "id": 1,
-        "strategy_name": "龙回头策略-2023上半年",
-        "start_date": "2023-01-01",
-        "end_date": "2023-06-30",
-        "initial_capital": "1000000.00",
-        "final_capital": "1085000.00",
-        "total_profit": "85000.00",
-        "total_return": "0.0850",
-        "max_drawdown": "-0.0320",
-        "max_profit": "120000.00",
-        "total_trades": 45,
-        "winning_trades": 28,
-        "losing_trades": 17,
-        "win_rate": "0.6222",
-        "created_at": "2023-07-01T10:30:00Z"
-    }
-]
-```
+### 3. 查询回测结果列表与详情
+
+- **列表端点**：`GET /api/backtest/portfolio/results/`（支持 `strategy_name`、`strategy_type`、`status`、`start_date`、`end_date` 过滤；精简响应不包含 `trades` 与 `equity_curve`）
+- **详情端点**：`GET /api/backtest/portfolio/<id>/`（返回完整参数 `params_json`、每日净值曲线 `equity_curve` 及高级绩效指标）
+- **交易日志端点**：`GET /api/backtest/portfolio/<id>/trades/`
+- **删除端点**：`DELETE /api/backtest/portfolio/<id>/delete/`（校验创建者或管理员权限）
 
 ---
 
@@ -389,19 +371,31 @@ up_limit = 1 if (close - prev_close) / prev_close > 0.096 else 0
 |------|------|------|
 | `id` | AutoField | 主键 |
 | `strategy_name` | CharField(100) | 策略名称（索引） |
+| `task_id` | CharField(100) | Celery 任务 ID（索引） |
+| `status` | CharField(20) | 任务状态 (`PENDING`/`RUNNING`/`SUCCESS`/`FAILURE`) |
+| `engine_type` | CharField(30) | 回测引擎 (`custom`/`backtrader`) |
+| `strategy_type` | CharField(50) | 策略类型 (`龙回头`/`连续涨停`) |
+| `created_by_id` | IntegerField | 创建用户 ID |
 | `start_date` | DateField | 回测开始日期 |
 | `end_date` | DateField | 回测结束日期 |
 | `initial_capital` | Decimal(15,2) | 初始资金 |
 | `capital_per_stock_ratio` | Decimal(5,4) | 单票资金占比 |
+| `params_json` | JSONField | 完整回测参数快照 |
 | `final_capital` | Decimal(15,2) | 最终资金 |
 | `total_profit` | Decimal(15,2) | 总盈利 |
 | `total_return` | Decimal(10,4) | 总收益率 |
+| `annual_return` | Decimal(10,4) | 年化收益率 |
 | `max_drawdown` | Decimal(10,4) | 最大回撤 |
-| `max_profit` | Decimal(15,2) | 最大盈利 |
+| `sharpe_ratio` | Decimal(10,4) | 夏普比率 |
+| `calmar_ratio` | Decimal(10,4) | 卡玛比率 |
+| `profit_factor` | Decimal(10,4) | 盈亏比 |
+| `max_profit` | Decimal(15,2) | 单笔最大盈利 |
+| `equity_curve` | JSONField | 每日净值与回撤序列 |
 | `total_trades` | Integer | 总交易次数 |
 | `winning_trades` | Integer | 盈利次数 |
 | `losing_trades` | Integer | 亏损次数 |
 | `win_rate` | Decimal(5,4) | 胜率 |
+| `error_message` | TextField | 失败错误信息 |
 | `created_at` | DateTimeField | 创建时间 |
 
 ### TradeLog（交易日志）
@@ -412,10 +406,10 @@ up_limit = 1 if (close - prev_close) / prev_close > 0.096 else 0
 | `portfolio_backtest` | ForeignKey | 所属回测（外键） |
 | `stock_code` | CharField(20) | 股票代码 |
 | `buy_date` | DateField | 买入日期 |
-| `buy_price` | Decimal(10,2) | 买入价格 |
+| `buy_price` | Decimal(10,2) | 买入均价 |
 | `sell_date` | DateField | 卖出日期 |
-| `sell_price` | Decimal(10,2) | 卖出价格 |
-| `sell_reason` | CharField(20) | 卖出原因（止盈/止损/超时） |
+| `sell_price` | Decimal(10,2) | 卖出均价 |
+| `sell_reason` | CharField(20) | 卖出原因 (`take_profit`/`stop_loss`/`timeout`/`end_of_backtest`) |
 | `quantity` | Integer | 买入数量 |
 | `profit` | Decimal(15,2) | 单笔盈利 |
 | `return_rate` | Decimal(10,4) | 单笔收益率 |
@@ -698,4 +692,4 @@ print(f"找到 {len(signals)} 个信号")
 
 ---
 
-**最后更新**：2026-01-23
+**最后更新**：2026-11-30

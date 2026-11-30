@@ -70,62 +70,65 @@ uv run celery -A vueStockapi worker -l info
 
 ## 📋 API 端点说明
 
-本项目提供以下API端点来支持回测功能：
+本项目提供以下组合回测 API 端点（完整模块手册见 [`backtest/README.md`](backtest/README.md)）：
 
-### 1. 启动批量回测
+### 1. 启动异步组合回测
 
-- **URL**: `/api/backtest/batch-run/`
+- **URL**: `/api/backtest/portfolio/run/`
 - **Method**: `POST`
-- **说明**: 启动一个异步的批量回测任务。请求成功后，会返回一个任务ID。
+- **说明**: 立即创建 `PENDING` 回测记录并投递至 Celery `backtest` 队列（`prefork` 多进程池），支持自定义引擎（`use_backtrader=false`）、Backtrader 龙回头引擎与连续涨停共享资金池引擎（`strategy_type="连续涨停"`）。
 - **请求体示例**:
   ```json
   {
       "filters": {
+          "strategy_name": "龙回头-2026Q4",
+          "strategy_type": "龙回头",
           "stock_code": "000001.SZ",
-          "start_date": "2023-01-01",
-          "end_date": "2023-03-31"
+          "start_date": "2026-10-01",
+          "end_date": "2026-10-31"
       },
       "backtest_params": {
+          "total_capital": 1000000,
+          "capital_per_stock_ratio": 0.1,
           "buy_timeout_days": 10,
           "hold_timeout_days": 60,
+          "use_backtrader": true,
+          "commission": 0.0003,
+          "slippage": 0.0,
+          "data_source": "tushare",
           "db_alias": "default"
       }
   }
   ```
-- **成功响应**:
+- **成功响应 (`202 Accepted`)**:
   ```json
   {
-      "message": "批处理回测任务已启动",
+      "message": "组合回测任务已启动",
       "task_id": "e2b73bbe-23af-4305-b2c4-895e932a82a6"
   }
   ```
 
-### 2. 查看回测结果
+### 2. 查询任务状态 / 结果列表 / 详情 / 交易明细 / 删除
 
-- **URL**: `/api/backtest/results/`
-- **Method**: `GET`
-- **说明**: 获取所有已完成的回测结果列表。结果按创建时间倒序排列。
-- **成功响应 (示例)**:
-  ```json
-  [
-      {
-          "id": 1,
-          "policy_id": 123,
-          "policy_db": "default",
-          "buy_timeout_days": 10,
-          "hold_timeout_days": 60,
-          "strategy_name": "MyStrategy",
-          "stock_code": "000001.SZ",
-          "start_date": "2023-01-01",
-          "end_date": "2023-03-31",
-          "initial_cash": "100000.00",
-          "final_value": "115000.00",
-          "total_return": "0.1500",
-          "sharpe_ratio": "1.2000",
-          "max_drawdown": "0.0500",
-          "created_at": "2025-11-20T10:00:00Z"
-      }
-  ]
+- **任务状态**: `GET /api/backtest/portfolio/task/<task_id>/`（返回 `PENDING/RUNNING/SUCCESS/FAILURE`、`result_id` 与绩效摘要）
+- **结果列表**: `GET /api/backtest/portfolio/results/`（精简分页响应，不含 `trades` 与 `equity_curve`，避免 N+1 查询）
+- **结果详情**: `GET /api/backtest/portfolio/<id>/`（返回完整参数 `params_json`、每日净值曲线 `equity_curve`、年化收益率、夏普比率、卡玛比率、盈亏比）
+- **交易明细**: `GET /api/backtest/portfolio/<id>/trades/`（返回整手成交数量、费后净盈亏与统一英文 `sell_reason`：`take_profit` / `stop_loss` / `timeout` / `end_of_backtest`）
+- **删除记录**: `DELETE /api/backtest/portfolio/<id>/delete/`（校验创建者或管理员权限）
+
+## 🔬 量化引擎近期核心优化（2026-11）
+
+- **消除未来函数**：严格在 `signal_date` 次日起至 `signal_date + buy_timeout_days` 窗口内按限价单撮合（低开按开盘价，否则按买点价），修复 Backtrader 缺失开盘价与市价单误用问题。
+- **A 股实盘约束与费率**：统一启用严格 `T+1`、100 股整手、停牌（`volume <= 0`）与一字涨跌停拦截、最低 5 元佣金 + 卖出 0.05% 印花税、同日触发时止损优先于止盈、期末未平仓头寸按收盘价强平对齐账实。
+- **连续涨停共享资金池与真前复权**：将 `run_limit_break_backtest` 重构为单 `Cerebro` 多标的共享资金池回测；`TushareDataService` 改用 `ts.pro_bar(adj='qfq')` 结合 `stk_limit` 精确判定涨跌停。
+- **数据库性能与线上表解耦**：`StrategyService` 改用数据库端过滤及 `800` 分片查询规避 Oracle `ORA-01795`；回测保持纯只读 Oracle，严禁改写 `PolicyDetails`，每日盘后信号状态由独立的 `StrategyService.track_active_signals` 无资金约束更新。
+- **测试与专用 Worker**：
+  ```bash
+  # 离线单元测试（使用 SQLite test_settings，不接触线上库）
+  .venv/bin/python manage.py test backtest.tests backtest.tests_comprehensive --settings=vueStockapi.test_settings -v 1
+
+  # 启动专用 CPU 回测 Worker（prefork 消费 backtest 队列）
+  ./deploy/start_backtest_worker.sh
   ```
 
 ## ⚙️ 项目管理命令
