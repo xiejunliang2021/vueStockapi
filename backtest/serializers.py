@@ -41,6 +41,7 @@ class BacktestParamsSerializer(serializers.Serializer):
     stop_loss = serializers.FloatField(
         default=0.05, min_value=0.01, max_value=1.0, help_text="止损阈值 (0.05 = 5%)"
     )
+    lookback_days = serializers.IntegerField(default=15, min_value=1, max_value=120, help_text="连续涨停买点回溯天数")
     data_source = serializers.ChoiceField(
         choices=['tushare', 'oracle'],
         default='tushare',

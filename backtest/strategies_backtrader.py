@@ -6,6 +6,7 @@ from decimal import Decimal
 import logging
 import backtrader as bt
 
+from basic.services.strategy_service import compute_dynamic_take_profit
 from .data_feeds import AStockPandasData
 
 logger = logging.getLogger(__name__)
@@ -117,10 +118,11 @@ class DragonTurnBacktraderStrategy(bt.Strategy):
             )
             stop_order.info['sell_reason'] = 'stop_loss'
 
+            tp_price = pos_info.get('effective_tp') or float(signal.take_profit_point)
             tp_order = self.sell(
                 data=data,
                 size=pos.size,
-                price=float(signal.take_profit_point),
+                price=tp_price,
                 exectype=bt.Order.Limit,
                 oco=stop_order,
             )
@@ -237,8 +239,18 @@ class DragonTurnBacktraderStrategy(bt.Strategy):
             exec_date = order.data.datetime.date(0)
             if order.isbuy():
                 qty = int(abs(order.executed.size))
-                cost = float(order.executed.price) * qty
+                exec_price = float(order.executed.price)
+                cost = exec_price * qty
                 signal = order.info.get('signal')
+                effective_tp = (
+                    compute_dynamic_take_profit(
+                        exec_price,
+                        float(signal.first_buy_point),
+                        float(signal.take_profit_point),
+                    )
+                    if signal is not None
+                    else None
+                )
                 self.pending_signals.pop(data_name, None)
                 self.positions_info[data_name] = {
                     'signal': signal,
@@ -246,6 +258,7 @@ class DragonTurnBacktraderStrategy(bt.Strategy):
                     'buy_qty': qty,
                     'buy_cost': cost,
                     'buy_comm': float(order.executed.comm),
+                    'effective_tp': effective_tp,
                     'sell_qty': 0,
                     'sell_proceeds': 0.0,
                     'sell_comm': 0.0,

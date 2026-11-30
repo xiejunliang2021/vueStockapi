@@ -11,6 +11,7 @@ from basic.services.strategy_service import (
     StrategySignal,
     _is_tradable_buy,
     _is_tradable_sell,
+    compute_dynamic_take_profit,
 )
 from ..bt_common import calculate_portfolio_metrics, save_backtest_result
 
@@ -191,10 +192,14 @@ class DragonTurnStrategy:
         low_p = bar.get('low', 0.0)
         close_p = bar.get('close', 0.0)
 
-        # 1. 止损优先于止盈（避免同一K线同时穿透时的乐观偏差）
+        # 1. 止损优先于止盈（止盈按实际成交价动态联动）
         if signal:
             stop_loss_pt = float(signal.stop_loss_point)
-            take_profit_pt = float(signal.take_profit_point)
+            take_profit_pt = compute_dynamic_take_profit(
+                float(position.entry_price),
+                float(signal.first_buy_point),
+                float(signal.take_profit_point),
+            )
             if low_p <= stop_loss_pt and _is_tradable_sell(bar):
                 fill_price = open_p if open_p <= stop_loss_pt else stop_loss_pt
                 return True, 'stop_loss', fill_price

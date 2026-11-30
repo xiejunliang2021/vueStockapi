@@ -300,18 +300,20 @@ curl -X POST http://127.0.0.1:8000/api/backtest/portfolio/run/ \
 **策略原理**：
 在强势股票回调到关键支撑位时买入，设定明确的止盈止损。
 
-**信号来源**：
-从 `basic_policydetails` 表读取预先计算的买卖点信号。
+**信号来源与买点计算**：
+从 `basic_policydetails` 表读取预先计算的买卖点信号（由 `StockDataFetcher.calculate_price_points` 生成）：
+- 首个涨停日前 15 个交易日内无涨停：取首个涨停日前 3 个交易日最高价作为基准高点（`first_buy_point`）。
+- 15 个交易日内存在涨停：从该涨停日前 3 日窗口起递归向前检查，遇到涨停继续前移，直至连续 3 个非涨停交易日取最高价。
 
 **买入条件**：
-1. 当日最低价 ≤ 第一买点 (`first_buy_point`)
-2. 未超过买入期限（信号日后 10 天内）
-3. 有足够资金（单票占比 × 当前现金）
+1. 当日最低价 ≤ 第一买点 (`first_buy_point`)，低开按开盘价成交，否则按 `first_buy_point` 限价成交
+2. 未超过买入期限（信号日后 `buy_timeout_days` 自然日内）
+3. 有足够资金（单票占比 × 当前总资产）
 
-**卖出条件**（优先级从高到低）：
-1. **止盈**：最高价 ≥ 止盈点 (`take_profit_point`)
-2. **止损**：最低价 ≤ 止损点 (`stop_loss_point`)
-3. **超时**：持仓天数 ≥ `hold_timeout_days`
+**卖出条件**（优先级从高到低，严格 `T+1`）：
+1. **止损**：最低价 ≤ 止损点 (`stop_loss_point`)（同日与止盈同时触及时止损优先）
+2. **动态止盈**：最高价 ≥ 动态止盈价（`compute_dynamic_take_profit` 按实际买入成交价 × `take_profit_point / first_buy_point` 联动计算）
+3. **超时**：持仓天数 ≥ `hold_timeout_days`（或到达回测末日强制平仓 `end_of_backtest`）
 
 **参数配置**：
 ```python

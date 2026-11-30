@@ -118,6 +118,9 @@ uv run celery -A vueStockapi worker -l info
 
 ## 🔬 量化引擎近期核心优化（2026-11）
 
+- **龙回头递归买点计算**（`basic/utils.py`）：`StockDataFetcher.calculate_price_points` 15 日内存在涨停时从涨停前 3 日窗口起递归向前跳过所有涨停日，直到连续 3 个非涨停交易日取最高价；15 日内无涨停时直接取首个涨停日前 3 日最高价；新增 `up_limit > 0` 与 `Decimal` 容差校验避免脏数据误判。
+- **龙回头实际成交价动态止盈**（`basic/services/strategy_service.py`、`backtest/services/backtest_service.py`、`backtest/strategies_backtrader.py`、`basic/utils.py`）：新增 `compute_dynamic_take_profit` 工具函数，在自定义回测引擎、Backtrader 引擎（`DragonTurnBacktraderStrategy`）、盘后信号跟踪器（`track_active_signals`）与 `analyze_trading_signals` 中，统一按实际买入成交价（含低开与滑点）与信号原止盈比例动态联动计算止盈价，同时保持止损优先于止盈。
+- **连续涨停回溯参数透传**（`backtest/serializers.py`、`backtest/tasks.py`、`backtest/strategies_limit_break.py`）：将连续涨停默认 `lookback_days` 调整为 `15`，并支持通过回测 API `backtest_params.lookback_days` 配置透传。
 - **消除未来函数**：严格在 `signal_date` 次日起至 `signal_date + buy_timeout_days` 窗口内按限价单撮合（低开按开盘价，否则按买点价），修复 Backtrader 缺失开盘价与市价单误用问题。
 - **A 股实盘约束与费率**：统一启用严格 `T+1`、100 股整手、停牌（`volume <= 0`）与一字涨跌停拦截、最低 5 元佣金 + 卖出 0.05% 印花税、同日触发时止损优先于止盈、期末未平仓头寸按收盘价强平对齐账实。
 - **连续涨停共享资金池与真前复权**：将 `run_limit_break_backtest` 重构为单 `Cerebro` 多标的共享资金池回测；`TushareDataService` 改用 `ts.pro_bar(adj='qfq')` 结合 `stk_limit` 精确判定涨跌停。
@@ -125,7 +128,7 @@ uv run celery -A vueStockapi worker -l info
 - **测试与专用 Worker**：
   ```bash
   # 离线单元测试（使用 SQLite test_settings，不接触线上库）
-  .venv/bin/python manage.py test backtest.tests backtest.tests_comprehensive --settings=vueStockapi.test_settings -v 1
+  .venv/bin/python manage.py test backtest basic --settings=vueStockapi.test_settings -v 1
 
   # 启动专用 CPU 回测 Worker（prefork 消费 backtest 队列）
   ./deploy/start_backtest_worker.sh

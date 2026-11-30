@@ -24,7 +24,7 @@ class LimitBreakStrategy(bt.Strategy):
         profit_target=0.10,   # 止盈目标: 10%
         stop_loss=0.05,       # 止损阈值: 5%
         max_hold_days=30,     # 最大持仓交易日数
-        lookback_days=20,     # 买点计算回溯天数
+        lookback_days=15,     # 买点计算回溯天数
         max_wait_days=100,    # 买点等待最大天数（自然日）
         position_pct=0.02,    # 每次买入占总资产比例
         commission=0.0003,    # 佣金率（用于资金预留估算）

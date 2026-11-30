@@ -47,6 +47,18 @@ def _is_tradable_sell(bar: Dict) -> bool:
     return True
 
 
+def compute_dynamic_take_profit(
+    actual_buy_price: float,
+    first_buy_point: float,
+    signal_take_profit: float,
+) -> float:
+    """按实际买入成交价与信号原定止盈幅度动态联动计算止盈价"""
+    if actual_buy_price > 0 and first_buy_point > 0 and signal_take_profit > 0:
+        tp_ratio = signal_take_profit / first_buy_point
+        return round(actual_buy_price * tp_ratio, 2)
+    return signal_take_profit
+
+
 class StrategySignal:
     """策略信号数据传输对象（DTO）"""
 
@@ -298,15 +310,20 @@ class StrategyService:
                     policy.second_buy_time = trade_date
                     changed = True
 
-                # 止损优先于止盈，避免乐观偏差
+                # 止损优先于止盈，避免乐观偏差（止盈按实际成交价动态联动）
+                effective_tp_pt = compute_dynamic_take_profit(
+                    entry_price or first_buy_pt,
+                    first_buy_pt,
+                    take_profit_pt,
+                )
                 sell_reason = None
                 sell_price = None
                 if bar['low'] <= stop_loss_pt:
                     sell_reason = 'stop_loss'
                     sell_price = bar['open'] if bar['open'] <= stop_loss_pt else stop_loss_pt
-                elif bar['high'] >= take_profit_pt:
+                elif bar['high'] >= effective_tp_pt:
                     sell_reason = 'take_profit'
-                    sell_price = bar['open'] if bar['open'] >= take_profit_pt else take_profit_pt
+                    sell_price = bar['open'] if bar['open'] >= effective_tp_pt else effective_tp_pt
                 elif (trade_date - entry_date).days >= hold_timeout_days:
                     sell_reason = 'timeout'
                     sell_price = bar['close']

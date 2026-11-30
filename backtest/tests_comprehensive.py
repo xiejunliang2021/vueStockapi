@@ -454,6 +454,218 @@ class DecouplingAndApiTests(TestCase):
         )
         self.assertEqual(bad_req.status_code, 400)
 
+
+class RecursivePointsAndDynamicTakeProfitTests(TestCase):
+    databases = {'default', 'mysql'}
+
+    def test_calculate_price_points_no_limit_uses_3days_and_with_limit_recurses(self):
+        """验证 15 天内无涨停取前 3 天最高价；15 天内有涨停递归跳过嵌套涨停窗口"""
+        from basic.utils import StockDataFetcher
+
+        fetcher = StockDataFetcher.__new__(StockDataFetcher)
+
+        # 场景1：15天内无涨停，前14天有高价 6.70，但前3天最高价只有 6.12
+        st1 = _create_stock('000679.SZ', '测试股1')
+        base = date(2024, 7, 1)
+        bars_no_limit = []
+        for d in range(15):
+            high_p = 6.70 if d == 1 else (6.12 if d == 14 else 6.02)
+            bars_no_limit.append((d, 6.00, high_p, 5.80, 5.95, 10000, 6.60, 5.40))
+        _create_bars(st1, base, bars_no_limit)
+
+        hist1 = list(StockDailyData.objects.filter(stock=st1).order_by('-trade_date')[:15])
+        pts1 = fetcher.calculate_price_points(hist1)
+        self.assertEqual(pts1['max_high'], 6.12)
+
+        # 场景2：15天内有涨停(d=12)，且其前3天(d=9,10,11)中 d=10 又涨停，必须继续递归到 d=7,8,9? -> d=7,8,9 中无涨停则跳过 d=10 取 d=7,8,9 最高价
+        st2 = _create_stock('000680.SZ', '测试股2')
+        bars_recursive = []
+        for d in range(16):
+            if d == 12:
+                bars_recursive.append((d, 6.50, 7.15, 6.50, 7.15, 20000, 7.15, 5.85))  # 15天内最近涨停
+            elif d == 10:
+                bars_recursive.append((d, 6.20, 6.82, 6.20, 6.82, 20000, 6.82, 5.58))  # 递归遇到的更早涨停
+            elif d == 8:
+                bars_recursive.append((d, 5.90, 6.25, 5.85, 6.10, 15000, 6.71, 5.49))  # 最终无涨停3日窗口最高 6.25
+            else:
+                bars_recursive.append((d, 5.80, 6.05, 5.75, 5.95, 15000, 6.60, 5.40))
+        _create_bars(st2, base, bars_recursive)
+
+        hist2 = list(StockDailyData.objects.filter(stock=st2).order_by('-trade_date')[:15])
+        pts2 = fetcher.calculate_price_points(hist2)
+        self.assertEqual(pts2['max_high'], 6.25)
+
+    def test_dynamic_take_profit_linked_to_actual_fill_price(self):
+        """低开按实际成交价 5.87 买入时，止盈线按原目标比例联动至 6.31 而非死守 6.58/7.20"""
+        st = _create_stock('000681.SZ', '动态止盈股')
+        sig_date = date(2024, 8, 1)
+        PolicyDetails.objects.create(
+            stock=st,
+            date=sig_date,
+            first_buy_point=Decimal('6.70'),
+            stop_loss_point=Decimal('5.36'),
+            take_profit_point=Decimal('7.20'),
+            strategy_type='龙回头',
+            current_status='L',
+        )
+        _create_bars(st, sig_date, [
+            (0, 6.21, 6.23, 5.91, 5.91, 100000, 7.23, 5.91),
+            # 次日低开 5.87 买入
+            (1, 5.87, 6.28, 5.87, 6.21, 100000, 6.50, 5.32),
+            # T+1 冲高至 6.43 >= 6.31 (5.87 * 7.20 / 6.70)，动态止盈触发！
+            (2, 6.21, 6.43, 6.16, 6.40, 100000, 6.83, 5.59),
+            (3, 6.40, 6.45, 6.30, 6.35, 100000, 7.04, 5.76),
+        ])
+
+        for use_bt in (False, True):
+            svc = BacktraderBacktestService() if use_bt else BacktestService()
+            res = svc.run_backtest(
+                strategy_name=f'dynamic_tp_{use_bt}',
+                start_date=sig_date,
+                end_date=sig_date + timedelta(days=3),
+                initial_capital=Decimal('1000000'),
+                capital_per_stock_ratio=Decimal('0.1'),
+                buy_timeout_days=5,
+                hold_timeout_days=60,
+            )
+            bt_obj = PortfolioBacktest.objects.using('mysql').get(id=res['result_id'])
+            self.assertEqual(bt_obj.total_trades, 1)
+            tr = TradeLog.objects.using('mysql').get(portfolio_backtest=bt_obj)
+            self.assertEqual(tr.buy_price, Decimal('5.87'))
+            self.assertEqual(tr.sell_price, Decimal('6.31'))
+            self.assertEqual(tr.sell_reason, 'take_profit')
+
+    def test_limit_break_default_lookback_is_15(self):
+        from backtest.strategies_limit_break import LimitBreakStrategy
+        self.assertEqual(LimitBreakStrategy.params.lookback_days, 15)
+
+    def test_calculate_price_points_multi_recursion_and_zero_up_limit_guard(self):
+        """连续涨停多层递归跳过，且 up_limit=0 不会误判为涨停"""
+        from basic.utils import StockDataFetcher
+
+        fetcher = StockDataFetcher.__new__(StockDataFetcher)
+        st = _create_stock('000682.SZ', '多层递归股')
+        base = date(2024, 9, 1)
+        bars = []
+        # d=14..0: d=14(6.00) 无涨停; d=13 涨停; d=11,12 连续涨停; d=9 涨停; d=6,7,8 无涨停(最高6.33)
+        # 且 d=10 up_limit=0, close=0 模拟脏数据，不应误判为涨停
+        for d in range(16):
+            if d == 13:
+                bars.append((d, 6.50, 7.15, 6.50, 7.15, 20000, 7.15, 5.85))
+            elif d == 12:
+                bars.append((d, 6.30, 6.80, 6.30, 6.80, 20000, 6.80, 5.50))
+            elif d == 11:
+                bars.append((d, 6.10, 6.50, 6.10, 6.50, 20000, 6.50, 5.30))
+            elif d == 10:
+                bars.append((d, 5.90, 6.10, 5.85, 0.00, 10000, 0.00, 0.00))
+            elif d == 9:
+                bars.append((d, 5.80, 6.40, 5.80, 6.40, 20000, 6.40, 5.20))
+            elif d == 7:
+                bars.append((d, 5.90, 6.33, 5.85, 6.15, 15000, 6.80, 5.50))
+            else:
+                bars.append((d, 5.80, 6.00, 5.75, 5.90, 15000, 6.60, 5.40))
+        _create_bars(st, base, bars)
+
+        hist = list(StockDailyData.objects.filter(stock=st).order_by('-trade_date')[:15])
+        pts = fetcher.calculate_price_points(hist)
+        self.assertEqual(pts['max_high'], 6.33)
+
+    def test_track_active_signals_and_utils_dynamic_take_profit(self):
+        """track_active_signals 与 analyze_trading_signals 均按实际买入价动态联动止盈"""
+        from basic.services.strategy_service import StrategyService
+        from basic.utils import StockDataFetcher
+
+        st1 = _create_stock('000683.SZ', '跟踪动态止盈1')
+        st2 = _create_stock('000684.SZ', '跟踪动态止盈2')
+        sig_date = date(2024, 10, 1)
+
+        p1 = PolicyDetails.objects.create(
+            stock=st1,
+            date=sig_date,
+            first_buy_point=Decimal('10.00'),
+            second_buy_point=Decimal('9.00'),
+            stop_loss_point=Decimal('8.00'),
+            take_profit_point=Decimal('11.00'),  # 1.10x
+            strategy_type='龙回头',
+            current_status='L',
+        )
+        for st in (st1, st2):
+            _create_bars(st, sig_date, [
+                (0, 10.20, 10.40, 10.10, 10.30, 100000, 11.30, 9.20),
+                # 次日低开 9.00 买入 -> 动态止盈线 = 9.00 * 1.10 = 9.90
+                (1, 9.00, 9.50, 8.95, 9.40, 100000, 11.30, 8.80),
+                # T+1 最高 9.95 >= 9.90（远低于原 11.00），应触发动态止盈
+                (2, 9.45, 9.95, 9.40, 9.85, 100000, 10.34, 8.46),
+            ])
+
+        summary = StrategyService().track_active_signals(as_of_date=sig_date + timedelta(days=2))
+        self.assertEqual(summary['succeeded'], 1)
+        p1.refresh_from_db()
+        self.assertEqual(p1.current_status, 'S')
+        self.assertEqual(p1.holding_price, Decimal('9.00'))
+        self.assertEqual(p1.take_profit_time, sig_date + timedelta(days=2))
+
+        # p2 通过 analyze_trading_signals 触发动态止盈
+        p2 = PolicyDetails.objects.create(
+            stock=st2,
+            date=sig_date,
+            first_buy_point=Decimal('10.00'),
+            second_buy_point=Decimal('8.50'),
+            stop_loss_point=Decimal('8.00'),
+            take_profit_point=Decimal('11.00'),  # 1.10x
+            strategy_type='龙回头',
+            current_status='L',
+        )
+        res = StockDataFetcher.__new__(StockDataFetcher).analyze_trading_signals(
+            start_date=sig_date.strftime('%Y-%m-%d'),
+            end_date=sig_date.strftime('%Y-%m-%d'),
+        )
+        self.assertEqual(res['status'], 'success')
+        p2.refresh_from_db()
+        self.assertEqual(p2.current_status, 'S')
+        self.assertEqual(p2.holding_price, Decimal('9.00'))
+        self.assertEqual(p2.take_profit_point, Decimal('9.90'))
+
+    def test_dynamic_take_profit_gap_up_and_slippage(self):
+        """跳空高开超过动态止盈线时按开盘价成交，且含滑点时止盈按滑点后实际成交价联动"""
+        st = _create_stock('000685.SZ', '跳空滑点股')
+        sig_date = date(2024, 11, 1)
+        PolicyDetails.objects.create(
+            stock=st,
+            date=sig_date,
+            first_buy_point=Decimal('10.00'),
+            stop_loss_point=Decimal('8.00'),
+            take_profit_point=Decimal('11.00'),  # 1.10x
+            strategy_type='龙回头',
+            current_status='L',
+        )
+        _create_bars(st, sig_date, [
+            (0, 10.20, 10.30, 10.10, 10.25, 100000, 11.20, 9.20),
+            # T+1 低开 9.00 买入；若 slippage=0.01，实际成交价 9.09，动态止盈 = round(9.09 * 1.10, 2) = 10.00
+            (1, 9.00, 9.50, 8.95, 9.40, 100000, 11.20, 8.80),
+            # T+2 跳空高开 10.20 >= 10.00，按开盘价 10.20（扣滑点）成交
+            (2, 10.20, 10.40, 10.05, 10.30, 100000, 10.34, 8.46),
+        ])
+
+        for use_bt in (False, True):
+            svc = BacktraderBacktestService() if use_bt else BacktestService()
+            res = svc.run_backtest(
+                strategy_name=f'dynamic_tp_gap_{use_bt}',
+                start_date=sig_date,
+                end_date=sig_date + timedelta(days=2),
+                initial_capital=Decimal('1000000'),
+                capital_per_stock_ratio=Decimal('0.1'),
+                buy_timeout_days=5,
+                hold_timeout_days=60,
+                slippage=0.01,
+            )
+            bt_obj = PortfolioBacktest.objects.using('mysql').get(id=res['result_id'])
+            self.assertEqual(bt_obj.total_trades, 1)
+            tr = TradeLog.objects.using('mysql').get(portfolio_backtest=bt_obj)
+            self.assertEqual(tr.buy_price, Decimal('9.09'))
+            self.assertEqual(tr.sell_reason, 'take_profit')
+            self.assertGreaterEqual(tr.sell_price, Decimal('10.00'))
+
     @patch('backtest.tasks.send_telegram_message')
     @patch('backtest.tasks.BacktraderBacktestService.run_backtest')
     def test_celery_task_passes_all_params_and_formats_tg_metrics(self, mock_run, mock_tg):

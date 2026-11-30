@@ -259,7 +259,7 @@ class BacktraderBacktestService:
         profit_target: float = 0.10,
         stop_loss: float = 0.05,
         max_hold_days: int = 30,
-        lookback_days: int = 20,
+        lookback_days: int = 15,
         max_wait_days: int = 100,
         position_pct: float = 0.02,
         commission: float = 0.0003,

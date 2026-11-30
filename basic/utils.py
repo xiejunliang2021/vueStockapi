@@ -1,5 +1,6 @@
 import tushare as ts
 from .models import Code, StockDailyData, TradingCalendar, PolicyDetails
+from .services.strategy_service import compute_dynamic_take_profit
 from decouple import config
 from django.db import transaction, connection
 import pandas as pd
@@ -771,55 +772,77 @@ class StockDataFetcher:
             logger.error(f"获取股票 {stock_id} 的历史数据时出错: {str(e)}")
             return None
 
+    def _is_limit_up_bar(self, bar):
+        """判断单根日线是否为涨停"""
+        up_limit = getattr(bar, 'up_limit', None)
+        close = getattr(bar, 'close', None)
+        if not up_limit or up_limit <= 0 or close is None:
+            return False
+        return abs(Decimal(str(close)) - Decimal(str(up_limit))) <= Decimal('0.001')
+
     def calculate_price_points(self, history_data):
         """计算关键价格点位
-        
-        Args:
-            history_data (list): 股票历史数据列表
-            
-        Returns:
-            dict: 包含计算出的价格点位的字典
+
+        规则：
+        - 输入 history_data 为首个涨停日前的最近 15 个交易日（按时间倒序）
+        - 若这 15 天内无涨停：直接取首个涨停日前 3 个交易日（recent_data[:3]）的最高价
+        - 若这 15 天内有涨停：从该涨停日前 3 天窗口起递归向前检查，
+          若 3 天窗口内仍包含涨停日，则将窗口继续前移至该涨停日之前的 3 天，
+          直到找到连续 3 个均非涨停的交易日，取其最高价。
         """
         try:
-            # 获取最近30天的数据
-            recent_data = history_data[:30]  # 已经是按时间倒序排列的列表
-            
-            # 检查最近15天是否有涨停
+            if not history_data:
+                raise ValueError("history_data 不能为空")
+
+            recent_data = history_data[:15]  # 按时间倒序排列（index 0 离首个涨停日最近）
+
             has_limit_up = False
             limit_up_date = None
-            
-            # 只检查最近15天的数据
-            for data in recent_data[:15]:
-                if data.close == data.up_limit:
+            for data in recent_data:
+                if self._is_limit_up_bar(data):
                     has_limit_up = True
                     limit_up_date = data.trade_date
                     break
-            
+
             if has_limit_up:
-                # 如果有涨停，获取涨停日前三天的数据（不包含涨停当天）
-                pre_limit_data = list(StockDailyData.objects.filter(
+                # 一次性向前多取历史数据并在内存中递归寻找连续3个非涨停交易日
+                older_bars = list(StockDailyData.objects.filter(
                     stock_id=history_data[0].stock_id,
-                    trade_date__lt=limit_up_date  # 小于涨停日期，不包含涨停当天
-                ).order_by('-trade_date')[:3])  # 获取涨停前3天的数据
-                
-                if len(pre_limit_data) == 3:
-                    # 使用涨停前三天的最高价（不包含涨停当天）
-                    max_high = Decimal(str(max(d.high for d in pre_limit_data)))
-                    logger.info(f"使用涨停 {limit_up_date} 前三天的最高价（不包含涨停当天）: {max_high}")
+                    trade_date__lt=limit_up_date
+                ).order_by('-trade_date')[:250])
+
+                idx = 0
+                selected_window = None
+                while idx + 3 <= len(older_bars):
+                    window = older_bars[idx:idx + 3]
+                    limit_positions = [i for i, bar in enumerate(window) if self._is_limit_up_bar(bar)]
+                    if not limit_positions:
+                        selected_window = window
+                        break
+                    # 窗口内存在涨停，跳过最远（最早）的涨停日继续递归向前检查
+                    idx += max(limit_positions) + 1
+
+                if selected_window:
+                    max_high = Decimal(str(max(d.high for d in selected_window)))
+                    logger.info(
+                        f"15天内有涨停({limit_up_date})，递归找到无涨停3日窗口 "
+                        f"[{selected_window[-1].trade_date}~{selected_window[0].trade_date}] 最高价: {max_high}"
+                    )
                 else:
-                    # 如果数据不足，使用传入的历史数据
-                    max_high = Decimal(str(max(d.high for d in history_data)))
-                    logger.info("涨停前数据不足，使用历史数据最高价")
+                    fallback_window = older_bars[:3] if older_bars else recent_data[:3]
+                    max_high = Decimal(str(max(d.high for d in fallback_window)))
+                    logger.warning("递归检查未找到完整无涨停3日窗口，使用兜底窗口最高价")
             else:
-                # 如果没有涨停，使用传入的历史数据
-                max_high = Decimal(str(max(d.high for d in history_data)))
-                logger.info("最近15天无涨停，使用历史数据最高价")
-            
+                # 15天内无涨停：取第一个涨停前3个交易日的最高价
+                pre3 = recent_data[:3]
+                max_high = Decimal(str(max(d.high for d in pre3)))
+                logger.info(f"最近15天无涨停，使用前3日最高价: {max_high}")
+
             # 使用Decimal进行所有计算
             min_low = max_high * Decimal('0.8')
             avg_price = max_high * Decimal('0.9')
             take_profit = max_high * Decimal('1.075')
-            
+
             return {
                 'max_high': float(max_high),
                 'min_low': float(min_low),
@@ -928,7 +951,12 @@ class StockDataFetcher:
                     if not first_buy_hit:
                         continue
                     
-                    # 处理第二买点和止盈
+                    # 处理第二买点和止盈（按实际买入成交价动态联动止盈）
+                    effective_tp = compute_dynamic_take_profit(
+                        float(signal.holding_price),
+                        float(signal.first_buy_point),
+                        float(signal.take_profit_point),
+                    )
                     for data in daily_data.filter(trade_date__gt=signal.first_buy_time):
                         # 检查止损
                         if data.low <= signal.stop_loss_point:
@@ -942,12 +970,14 @@ class StockDataFetcher:
                             signal.second_buy_time = data.trade_date
                             # 更新持仓价格和止盈点
                             signal.holding_price = round((float(data.close) + float(signal.holding_price)) / 2, 2)
-                            signal.take_profit_point = round(float(signal.holding_price) * 1.075, 2)
+                            effective_tp = round(float(signal.holding_price) * 1.075, 2)
+                            signal.take_profit_point = effective_tp
                             stats['second_buy'] += 1
                             continue
                         
                         # 检查止盈
-                        if data.high >= signal.take_profit_point:
+                        if data.high >= effective_tp:
+                            signal.take_profit_point = effective_tp
                             signal.take_profit_time = data.trade_date
                             signal.current_status = 'S'
                             stats['take_profit'] += 1
