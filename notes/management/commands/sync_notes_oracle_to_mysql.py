@@ -165,6 +165,21 @@ class Command(BaseCommand):
                 )
 
             target_ids = set(model.objects.using(TARGET_DB).values_list("id", flat=True))
+            # 先删后插：MySQL 里有、Oracle 里没有的行（按主键比对）先删掉，
+            # 再 upsert 源行。否则这些“僵尸行”会占着唯一键（如 FieldOption
+            # 的 (key, value)），导致随后按主键 INSERT 源行时报 Duplicate
+            # entry，整轮同步失败。Oracle 为唯一事实源头，MySQL 里多余的
+            # 行本来就该删；先删与后删的最终结果相同，只是先删能让 upsert
+            # 不被唯一键冲突打断。
+            oracle_ids = set(model.objects.using(SOURCE_DB).values_list("id", flat=True))
+            stale_ids = sorted(target_ids - oracle_ids)
+            deleted = 0
+            if stale_ids:
+                with transaction.atomic(using=TARGET_DB):
+                    deleted, _ = (
+                        model.objects.using(TARGET_DB).filter(pk__in=stale_ids).delete()
+                    )
+                target_ids -= set(stale_ids)
             counts = [0, 0]  # created, updated
             batch = []
             for src in source_qs.iterator(chunk_size=batch_size):
@@ -174,17 +189,9 @@ class Command(BaseCommand):
                     batch = []
             self._upsert_batch(model, batch, target_ids, counts)
 
-            # 删除：MySQL 里有、Oracle 里没有的行（按主键比对）
             # 核对用的 Oracle id 集在这里重新取（新鲜值），不用本轮开始时
             # 的 oracle_total：并发写入时旧快照会让行数核对误报。
             oracle_ids = set(model.objects.using(SOURCE_DB).values_list("id", flat=True))
-            stale_ids = sorted(target_ids - oracle_ids)
-            deleted = 0
-            if stale_ids:
-                with transaction.atomic(using=TARGET_DB):
-                    deleted, _ = (
-                        model.objects.using(TARGET_DB).filter(pk__in=stale_ids).delete()
-                    )
             mysql_ids = set(model.objects.using(TARGET_DB).values_list("id", flat=True))
             summary[name] = {
                 "created": counts[0],
