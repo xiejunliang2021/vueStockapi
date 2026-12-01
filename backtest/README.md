@@ -102,7 +102,7 @@
 **交易明细**：
 - 买入/卖出日期、均价、整手股数（100 的整数倍）
 - 持仓天数 (`hold_days`)、费后净盈亏 (`profit`)、收益率 (`return_rate`)
-- 统一英文卖出原因枚举：`take_profit`（止盈）/ `stop_loss`（止损）/ `timeout`（超时）/ `end_of_backtest`（期末平仓）
+- 统一英文卖出原因枚举：`take_profit`（止盈）/ `stop_loss`（止损）/ `ma_exit`（均线破位）/ `timeout`（超时）/ `end_of_backtest`（期末平仓）
 
 ---
 
@@ -138,6 +138,7 @@
 backtest/
 ├── models.py                    # 数据模型（PortfolioBacktest, TradeLog）
 ├── bt_common.py                 # A股佣金印花税模型、AStockBroker、绩效计算与事务持久化
+├── ma_filter.py                 # 均线过滤与均线破位出场模块（SMA/EMA、单/双均线、严格T-1）
 ├── views.py                     # API 视图（提交/任务状态/列表/详情/交易明细/删除）
 ├── tasks.py                     # Celery 异步任务（路由至 backtest 队列）
 ├── serializers.py               # 请求/响应序列化器（列表/详情拆分）
@@ -150,9 +151,10 @@ backtest/
 ├── strategies_backtrader.py     # 龙回头策略（Backtrader 多标的版）
 ├── strategies_limit_break.py    # 连续涨停策略（Backtrader 多标的共享资金池版）
 ├── data_feeds.py                # 自定义数据源（含涨跌停价字段）
-├── migrations/                  # MySQL 迁移脚本（含 0002 模型升级与 0003 数据清洗）
+├── migrations/                  # MySQL 迁移脚本（含 0002 模型升级、0003 清洗与 0004 ma_exit 枚举）
 ├── tests.py                     # 基础单元测试
-└── tests_comprehensive.py       # P0/P1/P2 全链路单元测试
+├── tests_comprehensive.py       # P0/P1/P2 全链路单元测试
+└── tests_ma_filter.py           # 均线过滤与均线破位出场单元测试
 ```
 
 ### 核心类说明
@@ -202,7 +204,7 @@ cd /home/opc/vueStockapi
 
 4. **运行自动化测试（离线 SQLite + Mock）**
 ```bash
-.venv/bin/python manage.py test backtest.tests backtest.tests_comprehensive --settings=vueStockapi.test_settings -v 1
+.venv/bin/python manage.py test backtest --settings=vueStockapi.test_settings -v 1
 ```
 
 ### 第一次回测
@@ -268,7 +270,18 @@ curl -X POST http://127.0.0.1:8000/api/backtest/portfolio/run/ \
 | `backtest_params.hold_timeout_days` | integer | ✅ | - | 最大持仓天数 |
 | `backtest_params.db_alias` | string | ✅ | "default" | 数据库别名 |
 | `backtest_params.use_backtrader` | boolean | ❌ | false | 是否使用 Backtrader 引擎 |
-| `backtest_params.commission` | number | ❌ | 0.0003 | 佣金率（仅 Backtrader） |
+| `backtest_params.commission` | number | ❌ | 0.0003 | 佣金率 |
+| `backtest_params.slippage` | number | ❌ | 0.0 | 单边滑点率 |
+| `backtest_params.enable_ma_price_filter` | boolean | ❌ | false | 启用「价格在 N 日均线之上」过滤 |
+| `backtest_params.ma_price_period` | integer | ❌ | 30 | 单均线周期（交易日，范围 2-500） |
+| `backtest_params.enable_ma_cross_filter` | boolean | ❌ | false | 启用「短期均线在长期均线之上」过滤 |
+| `backtest_params.ma_short_period` | integer | ❌ | 18 | 短期均线周期（交易日，需小于 `ma_long_period`） |
+| `backtest_params.ma_long_period` | integer | ❌ | 60 | 长期均线周期（交易日，范围 3-1000） |
+| `backtest_params.ma_logic` | string | ❌ | "and" | 双条件同时开启时的组合逻辑：`and` / `or` |
+| `backtest_params.ma_type` | string | ❌ | "sma" | 均线计算方式：`sma`（简单移动平均）/ `ema`（指数移动平均） |
+| `backtest_params.enable_ma_exit` | boolean | ❌ | null（跟随） | 是否启用均线破位卖出（默认只要开启任一均线条件即启用） |
+| `backtest_params.enable_stop_loss` | boolean | ❌ | true | 是否保留原有固定止损卖出（可关闭） |
+| `backtest_params.enable_timeout_exit` | boolean | ❌ | true | 是否保留原有持仓超时卖出（可关闭） |
 
 **响应示例**：
 ```json
@@ -363,6 +376,22 @@ up_limit = 1 if (close - prev_close) / prev_close > 0.096 else 0
 - 跟踪最小差值出现的日期
 - 统计从买点确定到最小差值的天数
 
+### 均线过滤与均线破位出场规则（通用附加策略）
+
+同时支持「龙回头」（自定义引擎 + Backtrader 引擎）与「连续涨停」（Backtrader 引擎），默认关闭以保持旧回测兼容。
+
+- **入场过滤（严格无未来函数）**：
+  - 在交易日 `T` 开盘前，使用**前一有效交易日（T-1）收盘价与均线**进行判断（排除 `volume <= 0` 停牌日）：
+    - 条件 A（单均线）：`close(T-1) > MA(ma_price_period)`（默认 30 日）
+    - 条件 B（双均线）：`MA(ma_short_period) > MA(ma_long_period)`（默认 18 日 > 60 日）
+  - 两条件可独立开关，同时开启时支持 `ma_logic="and"`（全部满足）或 `"or"`（满足其一）；均线支持 `sma` / `ema`。
+  - 不满足条件（或历史交易日不足均线周期）时当日不挂买单，信号保留在待买池中，等待窗口内每日动态复核。
+- **均线破位出场（严格 T+1）**：
+  - 持仓满足 `T > entry_date` 且启用 `enable_ma_exit` 时，若 `T-1` 收盘不再满足所选均线条件，则于 **`T` 日开盘价市价卖出**，卖出原因记为 `ma_exit`（均线破位）。
+  - 搭配 `enable_stop_loss=false` 与 `enable_timeout_exit=false` 可实现纯「均线破位 + 止盈」出场策略。
+- **自动数据预热**：
+  - 开启均线规则后，回测服务自动将历史行情拉取起点向前扩展 `max(ma_period) * 2 + 30` 自然日，确保 `start_date` 首日即可算出均线，同时交易与 `equity_curve` 仍严格从 `start_date` 开始。
+
 ---
 
 ## 数据模型
@@ -411,7 +440,7 @@ up_limit = 1 if (close - prev_close) / prev_close > 0.096 else 0
 | `buy_price` | Decimal(10,2) | 买入均价 |
 | `sell_date` | DateField | 卖出日期 |
 | `sell_price` | Decimal(10,2) | 卖出均价 |
-| `sell_reason` | CharField(20) | 卖出原因 (`take_profit`/`stop_loss`/`timeout`/`end_of_backtest`) |
+| `sell_reason` | CharField(20) | 卖出原因 (`take_profit`/`stop_loss`/`ma_exit`/`timeout`/`end_of_backtest`) |
 | `quantity` | Integer | 买入数量 |
 | `profit` | Decimal(15,2) | 单笔盈利 |
 | `return_rate` | Decimal(10,4) | 单笔收益率 |
@@ -694,4 +723,4 @@ print(f"找到 {len(signals)} 个信号")
 
 ---
 
-**最后更新**：2026-11-30
+**最后更新**：2026-12-01

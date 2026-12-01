@@ -62,6 +62,7 @@ class TradeLog(models.Model):
     SELL_REASON_CHOICES = [
         ('take_profit', '止盈'),
         ('stop_loss', '止损'),
+        ('ma_exit', '均线破位'),
         ('timeout', '超时'),
         ('end_of_backtest', '期末平仓'),
     ]

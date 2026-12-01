@@ -19,6 +19,7 @@ class ChinaStockCommission(bt.CommInfoBase):
         ('min_commission', 5.0),
         ('stocklike', True),
         ('commtype', bt.CommInfoBase.COMM_PERC),
+        ('percabs', True),  # 防止 CommInfoBase 在 COMM_PERC 模式下将 commission 再除以 100
     )
 
     def _getcommission(self, size, price, pseudoexec):

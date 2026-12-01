@@ -252,6 +252,119 @@ class LimitBreakPortfolioAndDataTests(TestCase):
             self.assertGreater(tr.hold_days, 0)
             self.assertNotEqual(tr.return_rate, Decimal('0'))
             self.assertEqual(tr.sell_reason, 'take_profit')
+            # 扣足双边 0.03% 佣金 + 0.05% 印花税后，10% 止盈净收益率应约为 9.88%（而非少收100倍佣金时的 9.93%）
+            self.assertLess(tr.return_rate, Decimal('0.0990'))
+            self.assertGreater(tr.return_rate, Decimal('0.0985'))
+
+    def test_china_stock_commission_percabs_exact_fees(self):
+        """验证 ChinaStockCommission 在 COMM_PERC 模式下设置 percabs=True，不将佣金率除以 100"""
+        from backtest.bt_common import ChinaStockCommission
+
+        comm_info = ChinaStockCommission(commission=0.0003, stamp_duty=0.0005, min_commission=5.0)
+        # 10万元买入：佣金 = 30元（不是最低5元）
+        self.assertAlmostEqual(comm_info._getcommission(10000, 10.0, False), 30.0, places=6)
+        # 11万元卖出：佣金 33元 + 印花税 55元 = 88元（不是 5 + 55 = 60元）
+        self.assertAlmostEqual(comm_info._getcommission(-10000, 11.0, False), 88.0, places=6)
+        # 1000元小额买入：触发最低5元佣金
+        self.assertAlmostEqual(comm_info._getcommission(100, 10.0, False), 5.0, places=6)
+
+    def test_limit_break_excludes_warmup_and_truncates_at_end_date(self):
+        """验证连续涨停净值曲线不包含 start_date 前预热日，且所有交易与净值严格截断于 end_date"""
+        import backtrader as bt
+        from backtest.bt_common import AStockBroker, ChinaStockCommission
+        from backtest.data_feeds import LimitBreakDataFeed
+        from backtest.strategies_limit_break import LimitBreakStrategy
+
+        st = _create_stock('600021.SH', '上海电力')
+        anchor = date(2024, 4, 1)
+        start_date = anchor + timedelta(days=15)
+        end_date = anchor + timedelta(days=17)
+
+        PolicyDetails.objects.create(
+            stock=st,
+            date=start_date,
+            first_buy_point=Decimal('10.00'),
+            stop_loss_point=Decimal('9.00'),
+            take_profit_point=Decimal('12.00'),
+            strategy_type='龙回头',
+            current_status='L',
+        )
+
+        bars = []
+        # Day 0..11: 12 天预热震荡（high=10.50 -> 场景A买点=10.50）
+        for d in range(12):
+            bars.append((d, 10.0, 10.50, 9.80, 10.0, 100000, 11.0, 9.0))
+        # Day 12, 13: 连续2天涨停（位于 start_date 前，依赖预热数据识别）
+        bars.append((12, 10.0, 11.0, 10.0, 11.0, 200000, 11.0, 9.0))
+        bars.append((13, 11.0, 12.1, 11.0, 12.1, 200000, 12.1, 9.9))
+        # Day 14, 15(start_date): 连续2天阴线下跌 -> 在 start_date 触发形态确认
+        bars.append((14, 12.0, 12.0, 11.4, 11.5, 150000, 13.31, 10.89))
+        bars.append((15, 11.4, 11.5, 10.8, 10.9, 150000, 12.65, 10.35))
+        # Day 16: 回调触及买点 10.50 买入
+        bars.append((16, 10.8, 10.9, 10.4, 10.6, 120000, 11.99, 9.81))
+        # Day 17(end_date): 未触及止盈/止损，应在 end_date 按收盘价 10.90 期末平仓
+        bars.append((17, 10.6, 11.0, 10.5, 10.9, 120000, 11.66, 9.54))
+        # Day 18(> end_date): 冲高至 12.00（绝不能在 end_date 之后触发止盈！）
+        bars.append((18, 10.9, 12.0, 10.8, 11.8, 150000, 11.99, 9.81))
+        _create_bars(st, anchor, bars)
+
+        # 1) 通过服务调用验证
+        res = BacktraderBacktestService().run_limit_break_backtest(
+            strategy_name='limit_break_strict_window',
+            start_date=start_date,
+            end_date=end_date,
+            initial_capital=Decimal('1000000'),
+            position_pct=0.10,
+            profit_target=0.10,
+            stop_loss=0.05,
+            max_hold_days=30,
+            lookback_days=10,
+            data_source='oracle',
+        )
+        self.assertEqual(res['status'], 'SUCCESS')
+        bt_obj = PortfolioBacktest.objects.using('mysql').get(id=res['result_id'])
+        curve_dates = [pt['date'] for pt in bt_obj.equity_curve]
+        self.assertEqual(curve_dates[0], start_date.strftime('%Y-%m-%d'))
+        self.assertEqual(curve_dates[-1], end_date.strftime('%Y-%m-%d'))
+        self.assertEqual(len(curve_dates), 3)
+
+        trades = list(TradeLog.objects.using('mysql').filter(portfolio_backtest=bt_obj))
+        self.assertEqual(len(trades), 1)
+        self.assertEqual(trades[0].buy_date, anchor + timedelta(days=16))
+        self.assertEqual(trades[0].sell_date, end_date)
+        self.assertEqual(trades[0].sell_reason, 'end_of_backtest')
+
+        # 2) 直接向 LimitBreakStrategy 喂入包含 end_date 之后 bar 的数据，策略自身也必须严格截断
+        df_rows = []
+        for offset, o, h, l, c, vol, up_l, dn_l in bars:
+            df_rows.append({
+                'trade_date': pd.Timestamp(anchor + timedelta(days=offset)),
+                'open': o, 'high': h, 'low': l, 'close': c, 'volume': vol,
+                'up_limit': 1 if abs(c - up_l) < 1e-4 else 0,
+                'limit_up_price': up_l, 'limit_down_price': dn_l,
+            })
+        full_df = pd.DataFrame(df_rows).set_index('trade_date')
+
+        cerebro = bt.Cerebro(cheat_on_open=True)
+        cerebro.setbroker(AStockBroker())
+        cerebro.broker.setcash(1000000.0)
+        cerebro.broker.addcommissioninfo(ChinaStockCommission())
+        cerebro.adddata(LimitBreakDataFeed(dataname=full_df), name='600021.SH')
+        cerebro.addstrategy(
+            LimitBreakStrategy,
+            profit_target=0.10,
+            stop_loss=0.05,
+            max_hold_days=30,
+            lookback_days=10,
+            position_pct=0.10,
+            start_date=start_date,
+            end_date=end_date,
+        )
+        strat = cerebro.run()[0]
+        self.assertEqual([d['date'] for d in strat.daily_values], [start_date, anchor + timedelta(days=16), end_date])
+        self.assertEqual(len(strat.trades_record), 1)
+        self.assertEqual(strat.trades_record[0]['sell_date'], end_date)
+        self.assertEqual(strat.trades_record[0]['sell_reason'], 'end_of_backtest')
 
     def test_oracle_ora_01795_chunking_and_board_exclusion(self):
         """验证 > 1000 只股票不会触发 ORA-01795，且 300/301/688/.BJ/ST 正确过滤"""

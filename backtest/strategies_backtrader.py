@@ -36,6 +36,9 @@ class DragonTurnBacktraderStrategy(bt.Strategy):
         ('commission', 0.0003),            # 佣金率（用于下单前资金预留估算）
         ('start_date', None),              # 买入区间起
         ('end_date', None),                # 买入区间止
+        ('ma_evaluator', None),            # 均线过滤/破位评估器 (MAFilterEvaluator)
+        ('enable_stop_loss', True),        # 是否启用原有固定止损
+        ('enable_timeout_exit', True),     # 是否启用原有持仓超时卖出
     )
 
     def __init__(self):
@@ -105,18 +108,35 @@ class DragonTurnBacktraderStrategy(bt.Strategy):
             if current_date <= pos_info['entry_date']:
                 continue
 
+            # 0. T-1 收盘均线破位 -> T 日开盘市价卖出（开盘即决定，优先级最高）
+            if self.p.ma_evaluator and self.p.ma_evaluator.should_exit(stock_code, current_date):
+                ma_order = self.sell(
+                    data=data,
+                    size=pos.size,
+                    exectype=bt.Order.Market,
+                )
+                ma_order.info['sell_reason'] = 'ma_exit'
+                self.active_orders[stock_code] = [ma_order]
+                continue
+
             signal = pos_info['signal']
             days_held = (current_date - pos_info['entry_date']).days
-            is_timeout = days_held >= self.p.hold_timeout_days
+            is_timeout = self.p.enable_timeout_exit and (days_held >= self.p.hold_timeout_days)
             is_last_bar = len(data) >= data.buflen()
 
-            stop_order = self.sell(
-                data=data,
-                size=pos.size,
-                price=float(signal.stop_loss_point),
-                exectype=bt.Order.Stop,
-            )
-            stop_order.info['sell_reason'] = 'stop_loss'
+            orders_for_stock = []
+            oco_anchor = None
+
+            if self.p.enable_stop_loss:
+                stop_order = self.sell(
+                    data=data,
+                    size=pos.size,
+                    price=float(signal.stop_loss_point),
+                    exectype=bt.Order.Stop,
+                )
+                stop_order.info['sell_reason'] = 'stop_loss'
+                orders_for_stock.append(stop_order)
+                oco_anchor = stop_order
 
             tp_price = pos_info.get('effective_tp') or float(signal.take_profit_point)
             tp_order = self.sell(
@@ -124,11 +144,12 @@ class DragonTurnBacktraderStrategy(bt.Strategy):
                 size=pos.size,
                 price=tp_price,
                 exectype=bt.Order.Limit,
-                oco=stop_order,
+                oco=oco_anchor,
             )
             tp_order.info['sell_reason'] = 'take_profit'
-
-            orders_for_stock = [stop_order, tp_order]
+            orders_for_stock.append(tp_order)
+            if oco_anchor is None:
+                oco_anchor = tp_order
 
             if is_timeout or is_last_bar:
                 close_reason = 'timeout' if is_timeout else 'end_of_backtest'
@@ -136,7 +157,7 @@ class DragonTurnBacktraderStrategy(bt.Strategy):
                     data=data,
                     size=pos.size,
                     exectype=bt.Order.Close,
-                    oco=stop_order,
+                    oco=oco_anchor,
                 )
                 close_order.info['same_bar_close'] = True
                 close_order.info['sell_reason'] = close_reason
@@ -160,6 +181,10 @@ class DragonTurnBacktraderStrategy(bt.Strategy):
 
             if self.getposition(data).size > 0 or stock_code in self.positions_info:
                 self.pending_signals.pop(stock_code, None)
+                continue
+
+            # 均线买入过滤（T-1 收盘校验，不满足则当日不买，保留在待买池继续观察）
+            if self.p.ma_evaluator and not self.p.ma_evaluator.can_buy(stock_code, current_date):
                 continue
 
             signal = entry['signal']
@@ -224,10 +249,11 @@ class DragonTurnBacktraderStrategy(bt.Strategy):
                         'hold_days': (current_date - pos_info['entry_date']).days,
                     })
 
-        self.daily_values.append({
-            'date': current_date,
-            'value': self.broker.getvalue(),
-        })
+        if not self.p.start_date or current_date >= self.p.start_date:
+            self.daily_values.append({
+                'date': current_date,
+                'value': self.broker.getvalue(),
+            })
 
     def notify_order(self, order):
         if order.status in [order.Submitted, order.Accepted]:

@@ -48,6 +48,53 @@ class BacktestParamsSerializer(serializers.Serializer):
         help_text="数据源：tushare(前复权) 或 oracle",
     )
 
+    # 均线过滤与均线破位出场参数（默认关闭以向后兼容）
+    enable_ma_price_filter = serializers.BooleanField(
+        default=False, help_text="是否启用「价格在N日均线之上」过滤"
+    )
+    ma_price_period = serializers.IntegerField(
+        default=30, min_value=2, max_value=500, help_text="单均线周期（交易日，默认30）"
+    )
+    enable_ma_cross_filter = serializers.BooleanField(
+        default=False, help_text="是否启用「短期均线在长期均线之上」过滤"
+    )
+    ma_short_period = serializers.IntegerField(
+        default=18, min_value=2, max_value=500, help_text="短期均线周期（交易日，默认18）"
+    )
+    ma_long_period = serializers.IntegerField(
+        default=60, min_value=3, max_value=1000, help_text="长期均线周期（交易日，默认60）"
+    )
+    ma_logic = serializers.ChoiceField(
+        choices=['and', 'or'],
+        default='and',
+        help_text="双条件同时开启时的组合逻辑：and(全部满足) 或 or(满足其一)",
+    )
+    ma_type = serializers.ChoiceField(
+        choices=['sma', 'ema'],
+        default='sma',
+        help_text="均线计算方式：sma(简单移动平均) 或 ema(指数移动平均)",
+    )
+    enable_ma_exit = serializers.BooleanField(
+        required=False,
+        allow_null=True,
+        default=None,
+        help_text="是否启用均线破位卖出（默认跟随均线过滤开关）",
+    )
+    enable_stop_loss = serializers.BooleanField(
+        default=True, help_text="是否启用原有固定止损卖出"
+    )
+    enable_timeout_exit = serializers.BooleanField(
+        default=True, help_text="是否启用原有持仓超时卖出"
+    )
+
+    def validate(self, data):
+        if data.get('enable_ma_cross_filter'):
+            short_p = data.get('ma_short_period', 18)
+            long_p = data.get('ma_long_period', 60)
+            if short_p >= long_p:
+                raise serializers.ValidationError("短期均线周期 (ma_short_period) 必须小于长期均线周期 (ma_long_period)")
+        return data
+
 
 class BatchFiltersSerializer(serializers.Serializer):
     """批处理回测的过滤条件"""

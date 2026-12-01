@@ -21,15 +21,18 @@ class LimitBreakStrategy(bt.Strategy):
     """
 
     params = dict(
-        profit_target=0.10,   # 止盈目标: 10%
-        stop_loss=0.05,       # 止损阈值: 5%
-        max_hold_days=30,     # 最大持仓交易日数
-        lookback_days=15,     # 买点计算回溯天数
-        max_wait_days=100,    # 买点等待最大天数（自然日）
-        position_pct=0.02,    # 每次买入占总资产比例
-        commission=0.0003,    # 佣金率（用于资金预留估算）
-        start_date=None,      # 允许触发新形态的开始日期
-        end_date=None,        # 允许触发买点/新形态的结束日期
+        profit_target=0.10,       # 止盈目标: 10%
+        stop_loss=0.05,           # 止损阈值: 5%
+        max_hold_days=30,         # 最大持仓交易日数
+        lookback_days=15,         # 买点计算回溯天数
+        max_wait_days=100,        # 买点等待最大天数（自然日）
+        position_pct=0.02,        # 每次买入占总资产比例
+        commission=0.0003,        # 佣金率（用于资金预留估算）
+        start_date=None,          # 允许触发新形态的开始日期
+        end_date=None,            # 允许触发买点/新形态的结束日期
+        ma_evaluator=None,        # 均线过滤/破位评估器 (MAFilterEvaluator)
+        enable_stop_loss=True,    # 是否启用原有固定止损
+        enable_timeout_exit=True, # 是否启用原有持仓超时卖出
         debug_mode=False,
     )
 
@@ -91,8 +94,21 @@ class LimitBreakStrategy(bt.Strategy):
             if order.alive():
                 self.cancel(order)
 
+    def _is_backtest_end_bar(self, data, current_date) -> bool:
+        """判断当前 K 线是否为回测区间的最后一个交易日（含 end_date 截断）"""
+        if len(data) >= data.buflen():
+            return True
+        if self.p.end_date:
+            if current_date >= self.p.end_date:
+                return True
+            if data.datetime.date(1) > self.p.end_date:
+                return True
+        return False
+
     def next_open(self):
         current_date = self.datas[0].datetime.date(0)
+        if self.p.end_date and current_date > self.p.end_date:
+            return
         available_cash = self.broker.getcash()
         total_value = self.broker.getvalue()
 
@@ -109,36 +125,52 @@ class LimitBreakStrategy(bt.Strategy):
             if data.volume[0] > 0:
                 state['hold_days'] += 1
 
+            # 0. T-1 收盘均线破位 -> T 日开盘市价卖出（开盘即决定，优先级最高）
+            if self.p.ma_evaluator and self.p.ma_evaluator.should_exit(stock_code, current_date):
+                ma_order = self.sell(
+                    data=data,
+                    size=pos.size,
+                    exectype=bt.Order.Market,
+                )
+                ma_order.info['sell_reason'] = 'ma_exit'
+                self.active_orders[stock_code] = [ma_order]
+                continue
+
             avg_cost = state['avg_buy_price']
             if not avg_cost or avg_cost <= 0:
                 continue
 
             sl_price = avg_cost * (1.0 - self.p.stop_loss)
             tp_price = avg_cost * (1.0 + self.p.profit_target)
-            is_timeout = state['hold_days'] >= self.p.max_hold_days
-            is_last_bar = len(data) >= data.buflen()
+            is_timeout = self.p.enable_timeout_exit and (state['hold_days'] >= self.p.max_hold_days)
+            is_last_bar = self._is_backtest_end_bar(data, current_date)
 
             orders_for_stock = []
+            oco_anchor = None
 
             # 止损优先，OCO 联动止盈与超时/期末平仓
-            stop_order = self.sell(
-                data=data,
-                size=pos.size,
-                price=sl_price,
-                exectype=bt.Order.Stop,
-            )
-            stop_order.info['sell_reason'] = 'stop_loss'
-            orders_for_stock.append(stop_order)
+            if self.p.enable_stop_loss:
+                stop_order = self.sell(
+                    data=data,
+                    size=pos.size,
+                    price=sl_price,
+                    exectype=bt.Order.Stop,
+                )
+                stop_order.info['sell_reason'] = 'stop_loss'
+                orders_for_stock.append(stop_order)
+                oco_anchor = stop_order
 
             tp_order = self.sell(
                 data=data,
                 size=pos.size,
                 price=tp_price,
                 exectype=bt.Order.Limit,
-                oco=stop_order,
+                oco=oco_anchor,
             )
             tp_order.info['sell_reason'] = 'take_profit'
             orders_for_stock.append(tp_order)
+            if oco_anchor is None:
+                oco_anchor = tp_order
 
             if is_timeout or is_last_bar:
                 close_reason = 'timeout' if is_timeout else 'end_of_backtest'
@@ -146,13 +178,13 @@ class LimitBreakStrategy(bt.Strategy):
                     data=data,
                     size=pos.size,
                     exectype=bt.Order.Close,
-                    oco=stop_order,
+                    oco=oco_anchor,
                 )
                 close_order.info['same_bar_close'] = True
                 close_order.info['sell_reason'] = close_reason
                 orders_for_stock.append(close_order)
 
-            # 二次买入（仅当首笔价格 * 0.90 高于止损线时才有触发可能）
+            # 二次买入（若开启止损则仅当首笔价格 * 0.90 高于止损线时才有触发可能；且需满足均线过滤）
             if (
                 state['buy_stage'] == 1
                 and state['buy_price'] is not None
@@ -160,9 +192,10 @@ class LimitBreakStrategy(bt.Strategy):
                 and not is_timeout
                 and not is_last_bar
                 and data.volume[0] > 0
+                and (self.p.ma_evaluator is None or self.p.ma_evaluator.can_buy(stock_code, current_date))
             ):
                 second_price = state['buy_price'] * 0.90
-                if second_price > sl_price:
+                if (not self.p.enable_stop_loss) or (second_price > sl_price):
                     qty2 = int(state['buy_quantity_first'] // 100) * 100
                     needed = qty2 * second_price * (1.0 + max(self.p.commission, 0.0005))
                     if qty2 >= 100 and available_cash >= needed:
@@ -197,6 +230,10 @@ class LimitBreakStrategy(bt.Strategy):
                 state['pattern_found_date'] = None
                 continue
 
+            # 均线买入过滤（T-1 收盘校验，不满足则当日不买，保留 target_buy_price 继续观察）
+            if self.p.ma_evaluator and not self.p.ma_evaluator.can_buy(stock_code, current_date):
+                continue
+
             buy_price = float(state['target_buy_price'])
             if buy_price <= 0:
                 continue
@@ -224,14 +261,17 @@ class LimitBreakStrategy(bt.Strategy):
         for stock_code in list(self.active_orders.keys()):
             self._cancel_day_orders(stock_code)
 
+        if self.p.end_date and current_date > self.p.end_date:
+            return
+
         # 对空仓股票更新买点等待差值或检测新形态
         for stock_code, data in self.data_by_name.items():
             pos = self.getposition(data)
             state = self.states[stock_code]
 
             if pos.size > 0:
-                # 兜底期末强平（若最后一根停牌导致 Broker 拦截）
-                if len(data) >= data.buflen() and state['buy_date'] is not None:
+                # 兜底期末强平（若最后一根停牌导致 Broker 拦截，或期末当日新开仓受 T+1 限制）
+                if self._is_backtest_end_bar(data, current_date) and state['buy_date'] is not None:
                     buy_qty = state['total_buy_qty']
                     buy_cost = state['total_buy_cost']
                     buy_price = (buy_cost / buy_qty) if buy_qty > 0 else float(pos.price)
@@ -289,10 +329,12 @@ class LimitBreakStrategy(bt.Strategy):
                         state['min_diff_date'] = None
                         state['days_to_min_diff'] = None
 
-        self.daily_values.append({
-            'date': current_date,
-            'value': self.broker.getvalue(),
-        })
+        # 仅记录回测区间 [start_date, end_date] 内的净值，避免预热期拉长跨度并稀释收益指标
+        if not self.p.start_date or current_date >= self.p.start_date:
+            self.daily_values.append({
+                'date': current_date,
+                'value': self.broker.getvalue(),
+            })
 
     def check_pattern(self, data):
         """检测：至少2天连续涨停 + 2天连续阴线下跌"""

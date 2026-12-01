@@ -21,6 +21,7 @@ from ..bt_common import (
     save_backtest_result,
 )
 from ..data_feeds import AStockPandasData, LimitBreakDataFeed
+from ..ma_filter import MAFilterConfig, MAFilterEvaluator
 from ..strategies_backtrader import DragonTurnBacktraderStrategy
 from ..strategies_limit_break import LimitBreakStrategy
 from .oracle_data_service import OracleDataService
@@ -66,11 +67,13 @@ class BacktraderBacktestService:
         db_alias: str = 'default',
         commission: float = 0.0003,
         slippage: float = 0.0,
+        ma_config: Optional[MAFilterConfig] = None,
         task_id: Optional[str] = None,
         created_by_id: Optional[int] = None,
         backtest_record=None,
     ) -> Dict:
         """使用 Backtrader 执行龙回头组合回测"""
+        ma_config = ma_config or MAFilterConfig()
         strategy_service = StrategyService(db_alias=db_alias)
 
         signals = strategy_service.get_signals_for_backtest(
@@ -100,6 +103,7 @@ class BacktraderBacktestService:
                     'commission': commission,
                     'slippage': slippage,
                     'db_alias': db_alias,
+                    **ma_config.to_params_dict(),
                 },
                 task_id=task_id,
                 created_by_id=created_by_id,
@@ -124,10 +128,11 @@ class BacktraderBacktestService:
             stock_codes.add(signal.stock_code)
         stock_codes = sorted(stock_codes)
 
+        query_start_date = start_date - timedelta(days=ma_config.warmup_calendar_days)
         extended_end_date = end_date + timedelta(days=buy_timeout_days + hold_timeout_days + 15)
         price_data = strategy_service.get_price_data(
             stock_codes=stock_codes,
-            start_date=start_date,
+            start_date=query_start_date,
             end_date=extended_end_date,
         )
 
@@ -137,6 +142,8 @@ class BacktraderBacktestService:
                 'message': '无法获取所需的价格数据',
                 'result_id': None,
             }
+
+        ma_evaluator = MAFilterEvaluator.from_price_data(price_data, ma_config)
 
         data_feeds = self._prepare_data_feeds(price_data, stock_codes, start_date, extended_end_date)
         if not data_feeds:
@@ -159,6 +166,9 @@ class BacktraderBacktestService:
             commission=commission,
             start_date=start_date,
             end_date=end_date,
+            ma_evaluator=ma_evaluator,
+            enable_stop_loss=ma_config.enable_stop_loss,
+            enable_timeout_exit=ma_config.enable_timeout_exit,
         )
 
         results = cerebro.run()
@@ -174,6 +184,7 @@ class BacktraderBacktestService:
             'commission': commission,
             'slippage': slippage,
             'db_alias': db_alias,
+            **ma_config.to_params_dict(),
         }
         portfolio_result = save_backtest_result(
             strategy_name=strategy_name,
@@ -266,6 +277,7 @@ class BacktraderBacktestService:
         slippage: float = 0.0,
         db_alias: str = 'default',
         data_source: str = 'tushare',
+        ma_config: Optional[MAFilterConfig] = None,
         task_id: Optional[str] = None,
         created_by_id: Optional[int] = None,
         backtest_record=None,
@@ -273,6 +285,7 @@ class BacktraderBacktestService:
         """
         连续涨停策略单 Cerebro 共享资金池多标的同时回测
         """
+        ma_config = ma_config or MAFilterConfig()
         oracle_service = OracleDataService(db_alias=db_alias)
 
         if stock_ids:
@@ -312,6 +325,7 @@ class BacktraderBacktestService:
                     'slippage': slippage,
                     'data_source': data_source,
                     'db_alias': db_alias,
+                    **ma_config.to_params_dict(),
                 },
                 task_id=task_id,
                 created_by_id=created_by_id,
@@ -329,9 +343,10 @@ class BacktraderBacktestService:
                 },
             }
 
-        # 前后窗口覆盖回溯均线、等待期和持仓期
-        query_start = start_date - timedelta(days=lookback_days * 2 + 25)
-        query_end = end_date + timedelta(days=max_wait_days + max_hold_days + 30)
+        # 前置窗口覆盖回溯均线与连续涨停形态，结束日期严格截断在 end_date
+        warmup_days = max(lookback_days * 2 + 25, ma_config.warmup_calendar_days)
+        query_start = start_date - timedelta(days=warmup_days)
+        query_end = end_date
 
         raw_dfs: Dict[str, pd.DataFrame] = {}
         if data_source == 'oracle':
@@ -353,6 +368,7 @@ class BacktraderBacktestService:
                 if df_data is not None and not df_data.empty:
                     raw_dfs[sid] = df_data
 
+        ma_evaluator = MAFilterEvaluator.from_dataframes(raw_dfs, ma_config)
         aligned_dfs = align_dataframes_to_calendar(raw_dfs)
         if not aligned_dfs:
             return {
@@ -376,6 +392,9 @@ class BacktraderBacktestService:
             commission=commission,
             start_date=start_date,
             end_date=end_date,
+            ma_evaluator=ma_evaluator,
+            enable_stop_loss=ma_config.enable_stop_loss,
+            enable_timeout_exit=ma_config.enable_timeout_exit,
             debug_mode=False,
         )
 
@@ -414,6 +433,7 @@ class BacktraderBacktestService:
             'slippage': slippage,
             'data_source': data_source,
             'db_alias': db_alias,
+            **ma_config.to_params_dict(),
         }
         portfolio_result = save_backtest_result(
             strategy_name=strategy_name,

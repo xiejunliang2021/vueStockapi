@@ -5,6 +5,7 @@ import traceback
 from celery import shared_task
 
 from utils.telegram import send_telegram_message
+from .ma_filter import MAFilterConfig
 from .models import PortfolioBacktest
 from .services.backtest_service import BacktestService
 from .services.backtrader_service import BacktraderBacktestService
@@ -66,6 +67,7 @@ def run_portfolio_backtest(self, filters, backtest_params, created_by_id=None):
         stock_code = filters.get('stock_code') or None
         commission = float(backtest_params.get('commission', 0.0003))
         slippage = float(backtest_params.get('slippage', 0.0))
+        ma_config = MAFilterConfig.from_params(backtest_params)
 
         use_backtrader = backtest_params.get('use_backtrader', False)
         engine_name = 'Backtrader' if use_backtrader else '自定义引擎'
@@ -92,6 +94,7 @@ def run_portfolio_backtest(self, filters, backtest_params, created_by_id=None):
                     slippage=slippage,
                     db_alias=db_alias,
                     data_source=data_source,
+                    ma_config=ma_config,
                     task_id=task_id,
                     created_by_id=created_by_id,
                     backtest_record=backtest_record,
@@ -110,6 +113,7 @@ def run_portfolio_backtest(self, filters, backtest_params, created_by_id=None):
                     db_alias=db_alias,
                     commission=commission,
                     slippage=slippage,
+                    ma_config=ma_config,
                     task_id=task_id,
                     created_by_id=created_by_id,
                     backtest_record=backtest_record,
@@ -129,6 +133,7 @@ def run_portfolio_backtest(self, filters, backtest_params, created_by_id=None):
                 commission=commission,
                 slippage=slippage,
                 db_alias=db_alias,
+                ma_config=ma_config,
                 task_id=task_id,
                 created_by_id=created_by_id,
                 backtest_record=backtest_record,

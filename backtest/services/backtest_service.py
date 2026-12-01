@@ -14,6 +14,7 @@ from basic.services.strategy_service import (
     compute_dynamic_take_profit,
 )
 from ..bt_common import calculate_portfolio_metrics, save_backtest_result
+from ..ma_filter import MAFilterConfig, MAFilterEvaluator
 
 logger = logging.getLogger(__name__)
 
@@ -166,11 +167,21 @@ class Portfolio:
 
 
 class DragonTurnStrategy:
-    """龙回头策略（无未来函数 + 严格 T+1 + 止损优先 + 真实撮合价）"""
+    """龙回头策略（无未来函数 + 严格 T+1 + 均线过滤/破位出场 + 止损优先 + 真实撮合价）"""
 
-    def __init__(self, buy_timeout_days: int = 10, hold_timeout_days: int = 60):
+    def __init__(
+        self,
+        buy_timeout_days: int = 10,
+        hold_timeout_days: int = 60,
+        ma_evaluator: Optional[MAFilterEvaluator] = None,
+        enable_stop_loss: bool = True,
+        enable_timeout_exit: bool = True,
+    ):
         self.buy_timeout_days = buy_timeout_days
         self.hold_timeout_days = hold_timeout_days
+        self.ma_evaluator = ma_evaluator
+        self.enable_stop_loss = enable_stop_loss
+        self.enable_timeout_exit = enable_timeout_exit
 
     def should_sell(
         self,
@@ -192,25 +203,36 @@ class DragonTurnStrategy:
         low_p = bar.get('low', 0.0)
         close_p = bar.get('close', 0.0)
 
+        # 0. T-1 收盘均线破位 -> T 日开盘市价卖出（开盘即决定，优先级最高）
+        if self.ma_evaluator and self.ma_evaluator.should_exit(position.stock_code, current_date):
+            if _is_tradable_sell(bar):
+                return True, 'ma_exit', open_p
+            if is_last_bar:
+                return True, 'end_of_backtest', close_p
+            return False, '', 0.0
+
         # 1. 止损优先于止盈（止盈按实际成交价动态联动）
         if signal:
-            stop_loss_pt = float(signal.stop_loss_point)
+            if self.enable_stop_loss:
+                stop_loss_pt = float(signal.stop_loss_point)
+                if low_p <= stop_loss_pt and _is_tradable_sell(bar):
+                    fill_price = open_p if open_p <= stop_loss_pt else stop_loss_pt
+                    return True, 'stop_loss', fill_price
+
             take_profit_pt = compute_dynamic_take_profit(
                 float(position.entry_price),
                 float(signal.first_buy_point),
                 float(signal.take_profit_point),
             )
-            if low_p <= stop_loss_pt and _is_tradable_sell(bar):
-                fill_price = open_p if open_p <= stop_loss_pt else stop_loss_pt
-                return True, 'stop_loss', fill_price
             if high_p >= take_profit_pt and _is_tradable_sell(bar):
                 fill_price = open_p if open_p >= take_profit_pt else take_profit_pt
                 return True, 'take_profit', fill_price
 
         # 2. 持仓超时（按当日收盘价）
-        days_held = (current_date - position.entry_date).days
-        if days_held >= self.hold_timeout_days and _is_tradable_sell(bar):
-            return True, 'timeout', close_p
+        if self.enable_timeout_exit:
+            days_held = (current_date - position.entry_date).days
+            if days_held >= self.hold_timeout_days and _is_tradable_sell(bar):
+                return True, 'timeout', close_p
 
         # 3. 回测末日强制平仓
         if is_last_bar:
@@ -225,6 +247,10 @@ class DragonTurnStrategy:
         # 严格消除未来函数：仅在信号日之后、截止日前检查买点
         buy_deadline = signal.signal_date + timedelta(days=self.buy_timeout_days)
         if not (signal.signal_date < current_date <= buy_deadline):
+            return False, 0.0
+
+        # 均线买入过滤（T-1 收盘校验，不满足则当日不买，保留在待买池继续观察）
+        if self.ma_evaluator and not self.ma_evaluator.can_buy(signal.stock_code, current_date):
             return False, 0.0
 
         if not _is_tradable_buy(bar):
@@ -258,10 +284,12 @@ class BacktestService:
         commission: float = 0.0003,
         slippage: float = 0.0,
         db_alias: str = 'default',
+        ma_config: Optional[MAFilterConfig] = None,
         task_id: Optional[str] = None,
         created_by_id: Optional[int] = None,
         backtest_record=None,
     ) -> Dict:
+        ma_config = ma_config or MAFilterConfig()
         strategy_service = StrategyService(db_alias=db_alias)
 
         signals = strategy_service.get_signals_for_backtest(
@@ -290,6 +318,7 @@ class BacktestService:
                     'commission': commission,
                     'slippage': slippage,
                     'db_alias': db_alias,
+                    **ma_config.to_params_dict(),
                 },
                 task_id=task_id,
                 created_by_id=created_by_id,
@@ -308,10 +337,11 @@ class BacktestService:
             }
 
         stock_codes = list({s.stock_code for s in signals})
+        query_start_date = start_date - timedelta(days=ma_config.warmup_calendar_days)
         extended_end_date = end_date + timedelta(days=buy_timeout_days + hold_timeout_days + 15)
         price_data = strategy_service.get_price_data(
             stock_codes=stock_codes,
-            start_date=start_date,
+            start_date=query_start_date,
             end_date=extended_end_date,
         )
 
@@ -321,6 +351,8 @@ class BacktestService:
                 'message': '无法获取所需的价格数据',
                 'result_id': None,
             }
+
+        ma_evaluator = MAFilterEvaluator.from_price_data(price_data, ma_config)
 
         portfolio = Portfolio(
             initial_capital=initial_capital,
@@ -332,6 +364,9 @@ class BacktestService:
         backtest_strategy = DragonTurnStrategy(
             buy_timeout_days=buy_timeout_days,
             hold_timeout_days=hold_timeout_days,
+            ma_evaluator=ma_evaluator,
+            enable_stop_loss=ma_config.enable_stop_loss,
+            enable_timeout_exit=ma_config.enable_timeout_exit,
         )
         trade_logs: List[Dict] = []
 
@@ -408,6 +443,7 @@ class BacktestService:
             'commission': commission,
             'slippage': slippage,
             'db_alias': db_alias,
+            **ma_config.to_params_dict(),
         }
         portfolio_result = save_backtest_result(
             strategy_name=strategy_name,

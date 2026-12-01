@@ -113,10 +113,16 @@ uv run celery -A vueStockapi worker -l info
 - **任务状态**: `GET /api/backtest/portfolio/task/<task_id>/`（返回 `PENDING/RUNNING/SUCCESS/FAILURE`、`result_id` 与绩效摘要）
 - **结果列表**: `GET /api/backtest/portfolio/results/`（精简分页响应，不含 `trades` 与 `equity_curve`，避免 N+1 查询）
 - **结果详情**: `GET /api/backtest/portfolio/<id>/`（返回完整参数 `params_json`、每日净值曲线 `equity_curve`、年化收益率、夏普比率、卡玛比率、盈亏比）
-- **交易明细**: `GET /api/backtest/portfolio/<id>/trades/`（返回整手成交数量、费后净盈亏与统一英文 `sell_reason`：`take_profit` / `stop_loss` / `timeout` / `end_of_backtest`）
+- **交易明细**: `GET /api/backtest/portfolio/<id>/trades/`（返回整手成交数量、费后净盈亏与统一英文 `sell_reason`：`take_profit` / `stop_loss` / `ma_exit` / `timeout` / `end_of_backtest`）
 - **删除记录**: `DELETE /api/backtest/portfolio/<id>/delete/`（校验创建者或管理员权限）
 
-## 🔬 量化引擎近期核心优化（2026-11）
+## 🔬 量化引擎近期核心优化（2026-11 ~ 2026-12）
+
+- **均线过滤与均线破位出场策略**（`backtest/ma_filter.py`、`backtest/serializers.py`、`backtest/tasks.py`、`backtest/services/backtest_service.py`、`backtest/services/backtrader_service.py`、`backtest/strategies_backtrader.py`、`backtest/strategies_limit_break.py`）：
+  - 同时接入「龙回头」（自定义引擎 + Backtrader 引擎）与「连续涨停」（Backtrader 引擎），默认关闭保持向后兼容。
+  - 支持独立开关与 `and`/`or` 组合：价格在 N 日均线之上（`enable_ma_price_filter`，默认 30 日）与短期均线在长期均线之上（`enable_ma_cross_filter`，默认 18 日 > 60 日），均线支持 `sma` / `ema`。
+  - 严格无未来函数与 T+1：开盘前按 `T-1` 有效交易日收盘数据（自动隔离停牌日并前置预热窗口）校验买入过滤与均线破位，破位后次日开盘价市价离场并记为 `sell_reason='ma_exit'`（均线破位）。
+  - 支持通过 `enable_stop_loss` 与 `enable_timeout_exit` 独立开关原有止损和超时卖出，可灵活组合纯「均线破位 + 止盈」策略。
 
 - **龙回头递归买点计算**（`basic/utils.py`）：`StockDataFetcher.calculate_price_points` 15 日内存在涨停时从涨停前 3 日窗口起递归向前跳过所有涨停日，直到连续 3 个非涨停交易日取最高价；15 日内无涨停时直接取首个涨停日前 3 日最高价；新增 `up_limit > 0` 与 `Decimal` 容差校验避免脏数据误判。
 - **龙回头实际成交价动态止盈**（`basic/services/strategy_service.py`、`backtest/services/backtest_service.py`、`backtest/strategies_backtrader.py`、`basic/utils.py`）：新增 `compute_dynamic_take_profit` 工具函数，在自定义回测引擎、Backtrader 引擎（`DragonTurnBacktraderStrategy`）、盘后信号跟踪器（`track_active_signals`）与 `analyze_trading_signals` 中，统一按实际买入成交价（含低开与滑点）与信号原止盈比例动态联动计算止盈价，同时保持止损优先于止盈。
