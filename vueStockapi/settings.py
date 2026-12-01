@@ -348,7 +348,10 @@ CELERY_TASK_ROUTES = {
 }
 
 # 添加 Celery Beat 特定配置
-DJANGO_CELERY_BEAT_TZ_AWARE = False
+# 必须为 True：USE_TZ=True 时 beat 须用带时区的 last_run_at；为 False 时 beat 写 naive UTC 时间，
+# Django 会按 TIME_ZONE(Asia/Shanghai)误转成 UTC，导致 last_run_at 比实际晚 8 小时，
+# 调度器一直认为任务到期，每约 5 分钟重复触发（2026-12-01 sync-to-notion 实测）。
+DJANGO_CELERY_BEAT_TZ_AWARE = True
 CELERY_BEAT_MAX_LOOP_INTERVAL = 5  # 降低循环间隔
 CELERY_BEAT_SYNC_EVERY = 1  # 每次循环都同步数据库
 # REST Framework 完整配置（唯一定义）
